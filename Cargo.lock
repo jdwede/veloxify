@@ -281,12 +281,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "bitter"
-version = "0.7.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f777c49153c6244286ce2e3ba0352295c4cbfe4b3368bedf7ec8ffe9dc5920d7"
-
-[[package]]
 name = "block-buffer"
 version = "0.10.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -664,7 +658,7 @@ dependencies = [
 
 [[package]]
 name = "cs2hl-capture"
-version = "0.4.19"
+version = "0.4.20"
 dependencies = [
  "anyhow",
  "hound",
@@ -675,7 +669,7 @@ dependencies = [
 
 [[package]]
 name = "cs2hl-cli"
-version = "0.4.19"
+version = "0.4.20"
 dependencies = [
  "anyhow",
  "chrono",
@@ -687,7 +681,7 @@ dependencies = [
 
 [[package]]
 name = "cs2hl-core"
-version = "0.4.19"
+version = "0.4.20"
 dependencies = [
  "ahash",
  "anyhow",
@@ -702,7 +696,7 @@ dependencies = [
 
 [[package]]
 name = "cs2hl-render"
-version = "0.4.19"
+version = "0.4.20"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2681,7 +2675,6 @@ version = "0.1.1"
 dependencies = [
  "ahash",
  "bit_reverse",
- "bitter",
  "bytes",
  "csgoproto",
  "derive_more 0.99.20",
@@ -4661,7 +4654,7 @@ dependencies = [
 
 [[package]]
 name = "veloxify"
-version = "0.4.19"
+version = "0.4.20"
 dependencies = [
  "anyhow",
  "chrono",
