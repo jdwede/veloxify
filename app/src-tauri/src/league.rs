@@ -120,13 +120,37 @@ fn fetch(lib: &Path) -> Result<Value> {
         .and_then(|a| a.iter().find(|l| l["league_id"].as_str() == Some(league_id)))
         .map(|l| l["active_members"].clone())
         .unwrap_or(json!([]));
-    let championship = current["championship_id"].as_str().filter(|c| !c.is_empty()).map(str::to_string).unwrap_or(championship);
+    let current_champ = current["championship_id"].as_str().filter(|c| !c.is_empty()).map(str::to_string).unwrap_or(championship);
+    // This season's stages, current first (e.g. Playoffs, then Regular Season), each with its own
+    // championship and conference. A stage that has just started has no standings or player stats
+    // yet: those come from the first stage that has them.
+    let season_id = current["season_id"].as_str().unwrap_or_default();
+    let mut stages: Vec<Value> = summary
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|l| l["league_id"].as_str() == Some(league_id))
+        .flat_map(|l| l["league_seasons_info"].as_array().cloned().unwrap_or_default())
+        .filter(|s| s["season_id"].as_str() == Some(season_id))
+        .flat_map(|s| s["season_standings"].as_array().cloned().unwrap_or_default())
+        .filter(|st| st["championship_id"].as_str().is_some_and(|c| !c.is_empty()))
+        .collect();
+    stages.sort_by_key(|st| st["championship_id"].as_str() != Some(current_champ.as_str()));
+    if stages.is_empty() {
+        let mut st = current["season_standing"].clone();
+        st["championship_id"] = json!(current_champ);
+        stages.push(st);
+    }
 
-    // Every team in your conference.
+    // Every team in your conference: the first stage with standings.
     let mut standings = vec![];
-    if let Some(conf) = current["season_standing"]["conference_id"].as_str() {
+    let mut stats_stage = stages[0].clone();
+    for st in &stages {
+        let Some(conf) = st["conference_id"].as_str() else { continue };
         for page in 0..MAX_PAGES {
-            let p = get(&agent, &format!("https://api.faceit.com/team-leagues/v2/standings?entityId={conf}&entityType=conference&offset={}&limit={PAGE}", page * PAGE))?;
+            let Ok(p) = get(&agent, &format!("https://api.faceit.com/team-leagues/v2/standings?entityId={conf}&entityType=conference&offset={}&limit={PAGE}", page * PAGE)) else {
+                break;
+            };
             let rows = p["standings"].as_array().cloned().unwrap_or_default();
             let n = rows.len();
             standings.extend(rows);
@@ -134,18 +158,24 @@ fn fetch(lib: &Path) -> Result<Value> {
                 break;
             }
         }
+        if !standings.is_empty() {
+            stats_stage = st.clone();
+            break;
+        }
     }
-    // Every player's stats in the division (FACEIT's stat keys; labels below).
+    // Every player's stats in the division (FACEIT's stat keys; labels below): from the stage the
+    // standings came from (FACEIT has none for a stage before its first game).
+    let championship = stats_stage["championship_id"].as_str().unwrap_or(current_champ.as_str()).to_string();
     let mut players = vec![];
-    if !championship.is_empty() {
-        for page in 0..MAX_PAGES {
-            let p = get(&agent, &format!("https://api.faceit.com/stats/v1/competitions/{championship}/players?page={page}&size={PAGE}&sort=stats.m2,desc"))?;
-            let rows = p["players"].as_array().cloned().unwrap_or_default();
-            let n = rows.len();
-            players.extend(rows);
-            if n < PAGE {
-                break;
-            }
+    for page in 0..MAX_PAGES {
+        let Ok(p) = get(&agent, &format!("https://api.faceit.com/stats/v1/competitions/{championship}/players?page={page}&size={PAGE}&sort=stats.m2,desc")) else {
+            break;
+        };
+        let rows = p["players"].as_array().cloned().unwrap_or_default();
+        let n = rows.len();
+        players.extend(rows);
+        if n < PAGE {
+            break;
         }
     }
     let labels: Value = get(&agent, "https://api.faceit.com/stats/v1/stats/configuration/cs2")
@@ -153,15 +183,22 @@ fn fetch(lib: &Path) -> Result<Value> {
         .and_then(|c| c["mapping"].as_object().cloned())
         .map(|m| m.into_iter().filter_map(|(k, v)| v["label"]["en"].as_str().map(|l| (k, json!(l)))).collect::<serde_json::Map<_, _>>().into())
         .unwrap_or(json!({}));
-    // Your team's league matches, played and to come.
+    // Your team's league matches this season, played and to come, in every stage (each marked
+    // with its stage: "Regular Season", "Playoffs").
     let matches = |status: &str| -> Value {
-        get(
-            &agent,
-            &format!(
-                "https://api.faceit.com/team-leagues/v2/matches?championship_ids={championship}&entityId={team_id}&entityType=PREMADE_TEAM&status={status}&offset=0&limit=40"
-            ),
-        )
-        .unwrap_or(json!([]))
+        let mut all = vec![];
+        for st in &stages {
+            let champ = st["championship_id"].as_str().unwrap_or_default();
+            let url = format!(
+                "https://api.faceit.com/team-leagues/v2/matches?championship_ids={champ}&entityId={team_id}&entityType=PREMADE_TEAM&status={status}&offset=0&limit=40"
+            );
+            let v = get(&agent, &url).unwrap_or(json!([]));
+            for mut m in v.as_array().or_else(|| v["items"].as_array()).cloned().unwrap_or_default() {
+                m["stage"] = st["stage_name"].clone();
+                all.push(m);
+            }
+        }
+        Value::Array(all)
     };
     let (finished, scheduled) = (matches("MATCH_STATUS_FINISHED"), matches("MATCH_STATUS_SCHEDULED"));
     let team = get(&agent, &format!("https://api.faceit.com/teams/v3/teams/{team_id}")).unwrap_or(json!({}));
@@ -174,6 +211,10 @@ fn fetch(lib: &Path) -> Result<Value> {
         "competition": game.competition,
         "league": { "id": league_id, "name": current["league_name"], "avatar": current["league_avatar_img"], "season": current["season_number"], "season_id": current["season_id"] },
         "standing": current["season_standing"],
+        // The stage the standings and division stats are from (the regular season while the
+        // playoffs haven't produced any), and every stage this season with your record in it.
+        "stats_stage": stats_stage,
+        "stages": stages,
         "roster": roster,
         "standings": standings,
         "players": players,

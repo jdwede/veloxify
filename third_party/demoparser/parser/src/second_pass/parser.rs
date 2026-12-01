@@ -1,3 +1,4 @@
+use crate::entity_handle::entity_handle_index;
 use crate::first_pass::parser::Frame;
 use crate::first_pass::parser::HEADER_ENDS_AT_BYTE;
 use crate::first_pass::parser_settings::FirstPassParser;
@@ -6,7 +7,7 @@ use crate::first_pass::prop_controller::*;
 use crate::first_pass::read_bits::read_varint;
 use crate::first_pass::read_bits::Bitreader;
 use crate::first_pass::read_bits::DemoParserError;
-use crate::first_pass::stringtables::parse_userinfo;
+use crate::first_pass::stringtables::apply_full_packet_string_tables;
 use crate::maps::demo_cmd_type_from_int;
 use crate::second_pass::collect_data::ProjectileRecord;
 use crate::second_pass::entities::Entity;
@@ -275,7 +276,7 @@ impl<'a> SecondPassParser<'a> {
                 svc_ClearAllStringTables => self.clear_stringtables(),
                 svc_VoiceData => self.parse_voice_data(msg_bytes),
                 GE_Source1LegacyGameEvent => self.parse_game_event(msg_bytes, &mut wrong_order_events),
-                svc_UserCmds => self.parse_user_cmd(msg_bytes),
+                svc_UserCmds => self.parse_user_cmd(msg_bytes, is_fullpacket),
                 GE_FireBulletsId => self.create_custom_event_fire_bullets(msg_bytes),
                 GE_PlayerBulletHitId => self.create_custom_event_player_bullet_hit(msg_bytes),
                 _ => Ok(()),
@@ -287,7 +288,7 @@ impl<'a> SecondPassParser<'a> {
         }
         Ok(())
     }
-    pub fn parse_user_cmd(&mut self, bytes: &[u8]) -> Result<(), DemoParserError> {
+    pub fn parse_user_cmd(&mut self, bytes: &[u8], is_fullpacket: bool) -> Result<(), DemoParserError> {
         // We simply inject the values into the entities as if they came from packet_ents like any other val.
 
         // This method is quite expensive so early exit it if not needed.
@@ -301,7 +302,8 @@ impl<'a> SecondPassParser<'a> {
         };
         for cmd in msg.commands {
             let player_slot = cmd.player_slot();
-            if player_slot < 0 {
+            // A fullpacket carries the live commands, tv_delay ahead of the replayed ones the next deltas build on.
+            if player_slot < 0 || is_fullpacket && self.usercmd_baselines.contains_key(&player_slot) {
                 continue;
             }
             let data = cmd.data.as_ref().filter(|data| !data.is_empty());
@@ -333,7 +335,7 @@ impl<'a> SecondPassParser<'a> {
         let Some(base) = user_cmd.base.as_ref() else {
             return;
         };
-        let entity_id = base.pawn_entity_handle() & 0x7ff;
+        let entity_id = entity_handle_index(base.pawn_entity_handle());
         let Some(Some(ent)) = self.entities.get_mut(entity_id as usize) else {
             return;
         };
@@ -425,7 +427,6 @@ impl<'a> SecondPassParser<'a> {
     }
 
     pub fn parse_full_packet(&mut self, bytes: &[u8], should_parse_entities: bool, buf: &mut Vec<u8>) -> Result<(), DemoParserError> {
-        self.string_tables = vec![];
         let full_packet = match CDemoFullPacket::decode(bytes) {
             Err(_e) => return Err(DemoParserError::MalformedMessage),
             Ok(p) => p,
@@ -440,24 +441,8 @@ impl<'a> SecondPassParser<'a> {
     }
 
     pub fn parse_full_packet_stringtables(&mut self, full_packet: &CDemoFullPacket) {
-        if let Some(string_table) = &full_packet.string_table {
-            for item in &string_table.tables {
-                if item.table_name == Some("instancebaseline".to_string()) {
-                    for i in &item.items {
-                        let k = i.str().parse::<u32>().unwrap_or(u32::MAX);
-                        self.baselines.insert(k, i.data().to_vec());
-                    }
-                }
-                if item.table_name == Some("userinfo".to_string()) {
-                    for i in &item.items {
-                        if let Ok(player) = parse_userinfo(&i.data()) {
-                            if player.steamid != 0 {
-                                self.stringtable_players.insert(player.userid, player);
-                            }
-                        }
-                    }
-                }
-            }
+        if let Some(snapshot) = &full_packet.string_table {
+            apply_full_packet_string_tables(snapshot, &mut self.string_tables, &mut self.baselines, &mut self.stringtable_players);
         }
     }
     fn clear_stringtables(&mut self) -> Result<(), DemoParserError> {

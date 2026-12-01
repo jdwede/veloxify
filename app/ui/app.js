@@ -247,9 +247,90 @@ function getDemos(matchIds) {
   if (tauri) tauri.core.invoke("get_demos", { matchIds });
   else openFaceitRoom(matchIds[0]);
 }
-// Stats-only FACEIT matches, newest first, recent enough that FACEIT still has the demo.
+// Stats-only FACEIT matches still without a downloaded demo, newest first, recent enough that
+// FACEIT still has it.
 const missingDemos = (ms, days = 30) =>
-  ms.filter((m) => m.stats_only && m.played_ts > Date.now() / 1000 - days * DAY_S).sort((a, b) => b.played_ts - a.played_ts).map((m) => m.faceit.match_id);
+  ms.filter((m) => m.stats_only && m.played_ts > Date.now() / 1000 - days * DAY_S && !demoFileOf(m.faceit.match_id)).sort((a, b) => b.played_ts - a.played_ts).map((m) => m.faceit.match_id);
+
+// ---- the three steps: Get demos -> Analyze matches -> Record highlights ------------------------
+// What the worker says about Veloxify's demos folder and the highlights still to film
+// (pipeline_info): the demo files, why any couldn't be analyzed, highlights to film and their
+// matches. null until the first answer.
+let pipeLoading = null;
+function loadPipe() {
+  if (!tauri) return Promise.resolve(null);
+  return (pipeLoading ||= tauri.core.invoke("pipeline_info")
+    .then((p) => (state.pipe = p))
+    .catch(() => (state.pipe ||= { files: [], failed: {}, highlights: 0, highlight_matches: [] }))
+    .finally(() => { pipeLoading = null; }));
+}
+// The downloaded demo of a FACEIT match (room id "1-<uuid>"), if it's in the demos folder.
+const demoFileOf = (room) => (room && state.pipe?.files?.find((n) => n.startsWith(`${room}-`))) || null;
+// Why that demo couldn't be analyzed last time, if it couldn't.
+const unreadableWhy = (room) => { const f = demoFileOf(room); return (f && state.pipe?.failed?.[f]) || ""; };
+// Stats-only matches whose demo is downloaded: they only need analyzing.
+const toAnalyze = (ms) => ms.filter((m) => m.stats_only && demoFileOf(m.faceit?.match_id)).sort((a, b) => b.played_ts - a.played_ts).map((m) => m.faceit.match_id);
+// A step's button was just pressed: it says so until the worker picks it up (a few seconds).
+const pipeClicked = { analyze: 0, film: 0 };
+const justClicked = (k) => Date.now() - pipeClicked[k] < 15e3;
+function analyzeDemos(ids) {
+  if (!ids.length || !tauri) return;
+  tauri.core.invoke("analyze_demos", { matchIds: ids });
+  pipeClicked.analyze = Date.now();
+  paintPipe();
+}
+function filmHighlights() {
+  const ids = state.pipe?.highlight_matches || [];
+  if (!ids.length || !tauri) return;
+  tauri.core.invoke("render_matches", { ids });
+  pipeClicked.film = Date.now();
+  paintPipe();
+}
+// The strip on Match history: each step with what's left, its button, and why something's stuck.
+function pipelineHtml() {
+  const p = state.pipe;
+  if (!tauri) return "";
+  const get = missingDemos(state.all, 3650);
+  const recent = missingDemos(state.all);
+  const analyze = toAnalyze(state.all);
+  const unreadable = analyze.filter((id) => unreadableWhy(id));
+  const q = live.queue, st = live.status?.state || "";
+  const downloading = demoRunActive();
+  const analyzing = st === "importing" && /^Analyzing/.test(live.status?.message || "");
+  const filming = st === "rendering";
+  const hl = p ? p.highlights : null;
+  const reasons = [...new Set(unreadable.map((id) => unreadableWhy(id).replace(/^demo parse failed: /, "")))].slice(0, 3).join(", ");
+  const step = (n, done, title, sub, btn) => `<div class="pipe-step ${done ? "done" : ""}">
+      <span class="pipe-n">${done ? ICONS.check : n}</span><div class="pipe-txt"><b>${title}</b><small>${sub}</small></div>${btn}</div>`;
+  const s1 = step(1, !get.length && !downloading, "Get demos",
+    downloading ? `Downloading ${Math.min(q.pos + 1, q.items.length)} of ${q.items.length}${q.paused ? " · paused while CS2 is open" : ""}`
+      : get.length ? `${get.length} match${get.length === 1 ? "" : "es"} without a demo${get.length > recent.length ? ` · ${get.length - recent.length} too old for FACEIT` : ""}`
+      : "Every demo is downloaded",
+    downloading ? "" : demoButton(recent, "btn primary small"));
+  const s2 = step(2, !analyze.length && !analyzing, "Analyze matches",
+    analyzing ? `${esc(live.status.message)} · each match's stats and highlights`
+      : analyze.length ? `${analyze.length} downloaded, not analyzed yet${unreadable.length ? ` · <span class="pipe-warn" title="${esc(reasons)}">${unreadable.length} couldn't be read last time</span>` : ""}`
+      : "Every downloaded match has its stats",
+    analyze.length && !analyzing ? `<button class="btn ${recent.length && !downloading ? "" : "primary"} small" data-analyze ${justClicked("analyze") ? "disabled" : ""}>${justClicked("analyze") ? "Starting…" : `Analyze ${analyze.length}`}</button>` : "");
+  const s3 = step(3, hl === 0 && !filming, "Record highlights",
+    filming ? "Filming in CS2 now (Stop is in the banner above)"
+      : hl === null ? "Counting…"
+      : hl ? `${hl} highlight${hl === 1 ? "" : "s"} in ${p.highlight_matches.length} match${p.highlight_matches.length === 1 ? "" : "es"} not filmed yet · uses CS2${analyze.length ? " · best after analyzing" : ""}`
+      : "Every highlight is filmed",
+    hl && !filming ? `<button class="btn ${analyze.length || recent.length ? "" : "primary"} small" data-film-highlights ${justClicked("film") ? "disabled" : ""}>${justClicked("film") ? "Starting…" : `Record ${hl}`}</button>` : "");
+  return `${s1}<span class="pipe-arrow">›</span>${s2}<span class="pipe-arrow">›</span>${s3}`;
+}
+// Repaints the strip (if the page has one) when the queue, status or demos change.
+function paintPipe() {
+  const el = document.getElementById("pipe");
+  if (!el) return;
+  const html = pipelineHtml();
+  if (el.dataset.html !== html) { el.dataset.html = html; el.innerHTML = html; }
+}
+document.addEventListener("click", (e) => {
+  if (e.target.closest("[data-analyze]")) { e.stopPropagation(); analyzeDemos(toAnalyze(state.all)); }
+  if (e.target.closest("[data-film-highlights]")) { e.stopPropagation(); filmHighlights(); }
+});
 const demoButton = (ids, cls = "btn") =>
   ids.length ? `<button class="${cls}" data-get-demos="${esc(ids.join(","))}">${ICONS.download} Get ${ids.length === 1 ? "the demo" : `${ids.length} demos`}</button>` : "";
 // Buttons made by demoButton() anywhere on the page.
@@ -7083,6 +7164,8 @@ async function renderLeague(view) {
     return `<span class="lg-opp">${t?.avatar_url ? `<img class="lg-tav" src="${esc(t.avatar_url)}" alt="">` : `<span class="lg-tav none"></span>`}<span><b>${esc(them.name || "TBD")}</b>${t ? `<small>${t.won || 0}-${t.lost || 0} · #${t.rank_start}</small>` : ""}</span></span>`;
   };
   const scoutBtn = (them, big) => (them.premade_team_id ? `<a class="btn ${big ? "primary" : "ghost small"} lg-scout" href="#/scout/${esc(them.premade_team_id)}" title="Their record, maps, map bans, players and demos">${ICONS.star} Analyze team</a>` : "");
+  // Matches outside the regular season (the playoffs) say which stage they're in.
+  const stageTag = (g) => (g.stage && !/regular/i.test(g.stage) ? ` <small class="lg-stage">${esc(g.stage)}</small>` : "");
   const matchRow = (g, done) => {
     const us = g.factions.find((f) => f.premade_team_id === L.team_id) || {};
     const them = g.factions.find((f) => f.premade_team_id !== L.team_id) || {};
@@ -7095,13 +7178,13 @@ async function renderLeague(view) {
     if (!done) {
       const at = new Date(g.scheduled_time);
       return `<div class="lg-match next">
-        <span class="lg-when"><span class="lg-next">Upcoming</span><b class="lg-count" data-at="${at.getTime()}">${countdown(at.getTime())}</b><small>${when(g.scheduled_time)}</small></span>
+        <span class="lg-when"><span class="lg-next">Upcoming${stageTag(g)}</span><b class="lg-count" data-at="${at.getTime()}">${countdown(at.getTime())}</b><small>${when(g.scheduled_time)}</small></span>
         ${opponent(them)}
         ${scoutBtn(them, true)}
       </div>`;
     }
     return `<${href ? `a href="${href}"` : "div"} class="lg-match ${won ? "win" : "loss"}">
-      <span class="lg-when">${fcDate(new Date(forfeit ? g.scheduled_time : g.started_time || g.scheduled_time))}</span>
+      <span class="lg-when">${fcDate(new Date(forfeit ? g.scheduled_time : g.started_time || g.scheduled_time))}${stageTag(g)}</span>
       <span class="ml-score"><span class="wl ${won ? "win" : "loss"}">${won ? "W" : "L"}</span><span><b class="${won ? "win" : "loss"}">${us.match_score ?? ""}</b> : <span class="theirs">${them.match_score ?? ""}</span></span>${forfeit ? `<small class="sub">forfeit</small>` : ""}</span>
       ${opponent(them)}
       <span class="lg-map">${map ? `${mapIcon(mapId)}<span>${esc(map)}</span>` : ""}</span>
@@ -7150,7 +7233,7 @@ async function renderLeague(view) {
         <div class="lg-div"><b>${esc(st.division_name || "")}</b> · ${esc(st.conference_name || "")} · ${esc(st.stage_name || "")} · ${esc(st.region_name || "")}</div>
       </div>
       <div class="lg-nums">
-        <div><b><span class="up">${st.wins ?? mine?.won ?? 0}</span>-<span class="down">${st.losses ?? mine?.lost ?? 0}</span></b><span>Record</span></div>
+        ${(L.stages || [st]).slice().reverse().map((s) => `<div><b><span class="up">${s.wins ?? 0}</span>-<span class="down">${s.losses ?? 0}</span></b><span>${esc(s.stage_name || "Record")}</span></div>`).join("")}
         <div><b>${place || "–"}</b><span>of ${L.standings.length} teams</span></div>
         <div><b>${mine?.points ?? 0}</b><span>Points</span></div>
       </div>
@@ -7168,7 +7251,7 @@ async function renderLeague(view) {
       ${team.length ? `<div class="table-wrap"><table class="lg-table"><thead><tr>${TCOLS.map(([k, t]) => `<th data-tsort="${k}" class="${leagueView.teamSort === k ? "on" : ""} ${k === "name" ? "left" : ""}">${t}${leagueView.teamSort === k ? (leagueView.teamDesc ? " ↓" : " ↑") : ""}</th>`).join("")}</tr></thead>
         <tbody>${team.map((p) => `<tr class="${p.is_me ? "me" : ""}">${TCOLS.map(([k]) => tcell(p, k)).join("")}</tr>`).join("")}</tbody></table></div>`
         : `<div class="empty small">Get the demos of your league matches (Match history → Get demos) and your team's stats show here.</div>`}</section>
-    <section class="panel lg-section"><div class="panel-head"><div class="h3">Standings</div><span class="grow"></span><span class="sub">${esc(st.division_name || "")} ${esc(st.conference_name || "")} · ${esc(st.stage_name || "")}</span></div>
+    <section class="panel lg-section"><div class="panel-head"><div class="h3">Standings</div><span class="grow"></span><span class="sub">${esc(st.division_name || "")} ${esc(st.conference_name || "")} · ${esc((L.stats_stage || st).stage_name || "")}</span></div>
       <div class="lg-standings-wrap"><table class="lg-table lg-standings"><thead><tr><th>#</th><th class="left">Team</th><th>Country</th><th>Matches</th><th>Won</th><th>Lost</th><th>+/-</th><th>Rounds</th><th>Points</th></tr></thead>
         <tbody>${mine ? standRow(mine, true) : ""}${standShown.map((t) => standRow(t, false)).join("")}</tbody></table></div>
       ${L.standings.length > STANDINGS_TOP ? `<button class="btn ghost lg-more" id="lg-stand-all">${leagueView.allStandings ? `Show top ${STANDINGS_TOP}` : `View all standings (${L.standings.length} teams)`}</button>` : ""}</section>
@@ -7623,6 +7706,9 @@ function historyRow(r, cols) {
   };
   const actions = r.demo
     ? `<button class="sqbtn ${r.hl ? "hl" : "dim"}" data-act="hl" title="${r.hl ? `${r.hl} highlight${r.hl === 1 ? "" : "s"}` : "No highlights in this match"}">${ICONS.star}${r.hl}</button>`
+    : demoFileOf(r.room) ? (unreadableWhy(r.room)
+      ? `<button class="sqbtn dl-failed" data-act="analyze" title="Downloaded, but the demo couldn't be read last time (${esc(unreadableWhy(r.room))}). Click to try again.">${ICONS.cross}</button>`
+      : `<button class="sqbtn dl-done" data-act="analyze" title="Downloaded, not analyzed yet. Click to analyze it now.">${ICONS.check}</button>`)
     : `<button class="sqbtn" data-act="demo" title="Get the demo: Veloxify opens the match room, you click FACEIT's download, Veloxify does the rest">${ICONS.download}</button>`;
   return `
     <div class="ml-grid ml-row ${r.result} clickable" style="${histGridStyle(cols)}" data-id="${esc(r.id)}" data-href="${matchHref(r.id)}" ${r.room ? `data-room="${esc(r.room)}"` : ""}>
@@ -7643,7 +7729,9 @@ function renderMatchHistory(view) {
   }
   const rows = sortHistory(all.filter((r) => (mh.source === "all" || r.source === mh.source) && (mh.result === "all" || r.result === mh.result) && (mh.map === "all" || r.map === mh.map)), mhSort);
   const maps = [...new Set(all.map((r) => r.map))].sort();
-  const missing = all.filter((r) => !r.demo).length;
+  const missing = all.filter((r) => !r.demo && !demoFileOf(r.room)).length;
+  // The demos folder's state comes from the worker: first time here, ask, then paint again.
+  if (tauri && !state.pipe) loadPipe().then(() => { if (document.body.contains(view)) renderMatchHistory(view); });
   const seg = (key, opts) => `<div class="seg" data-mkey="${key}">${opts.map(([v, label]) =>
     `<button data-v="${v}" class="${mh[key] === v ? "on" : ""}">${label}</button>`).join("")}</div>`;
   view.innerHTML = `
@@ -7652,7 +7740,6 @@ function renderMatchHistory(view) {
         <div class="h1">Match history</div>
         <span class="sub">${rows.length} matches</span>
         <span class="grow"></span>
-        ${demoButton(missingDemos(state.all), "btn primary")}
         <button class="btn ghost small" id="mh-cols" title="Pick the stats each match shows">${COLS_ICON} Columns</button>
         <div class="fc-filters">
           ${seg("source", [["all", "All"], ["faceit", "FACEIT"], ["valve", "Premier"]])}
@@ -7660,10 +7747,12 @@ function renderMatchHistory(view) {
           <select id="mhmap"><option value="all">All maps</option>${maps.map((m) => `<option value="${m}" ${mh.map === m ? "selected" : ""}>${esc(mapName(m))}</option>`).join("")}</select>
         </div>
       </div>
+      ${tauri ? `<div class="pipe" id="pipe"></div>` : ""}
       ${historyTable(rows.slice(0, mh.shown), cols, mhSort)}
       ${rows.length > mh.shown ? `<div style="text-align:center;margin-top:12px"><button class="btn" id="mhmore">Show more</button></div>` : ""}
       ${missing ? `<div class="ml-note">${missing} FACEIT match${missing === 1 ? "" : "es"} without a demo show FACEIT's stats only. Get the demo (download button) and Veloxify adds the rating, RWS, highlights and lowlights. FACEIT keeps demos for a few weeks.</div>` : ""}
     </section>`;
+  paintPipe();
   view.querySelectorAll(".seg[data-mkey]").forEach((el) => el.querySelectorAll("button").forEach((b) => (b.onclick = () => { mh[el.dataset.mkey] = b.dataset.v; mh.shown = 50; renderMatchHistory(view); })));
   view.querySelector("#mhmap").onchange = (e) => { mh.map = e.target.value; mh.shown = 50; renderMatchHistory(view); };
   const setCols = (list) => { savePickedCols("veloxify.historyCols", HIST_COLS, list); renderMatchHistory(view); };
@@ -7682,6 +7771,7 @@ function renderMatchHistory(view) {
     const act = e.target.closest("[data-act]")?.dataset.act;
     if (act === "room") return openFaceitRoom(row.dataset.room);
     if (act === "demo") return getDemos([row.dataset.room]);
+    if (act === "analyze") return analyzeDemos([row.dataset.room]);
     if (!row.dataset.href) return;
     location.hash = act === "hl" ? `${row.dataset.href}/highlights` : row.dataset.href;
   }));
@@ -8034,6 +8124,7 @@ async function renderSession(view, date, idx) {
     const act = e.target.closest("[data-act]")?.dataset.act;
     if (act === "room") return openFaceitRoom(row.dataset.room);
     if (act === "demo") return getDemos([row.dataset.room]);
+    if (act === "analyze") return analyzeDemos([row.dataset.room]);
     location.hash = act === "hl" ? `${row.dataset.href}/highlights` : row.dataset.href;
   }));
 }
@@ -9504,7 +9595,7 @@ const DL_TITLES = {
   now: "Downloading",
   paused: "Paused while CS2 is open",
   queued: "Waiting to download",
-  done: "Downloaded: analyzed once the rest are in",
+  done: "Downloaded: analyzing it now",
   failed: "FACEIT doesn't have this demo any more",
 };
 function demoRowState(room) {
@@ -9699,7 +9790,13 @@ function syncStickyTop() {
 }
 
 if (tauri) {
-  const setQueue = (q) => { live.queue = q; renderBanner(); paintDemoRows(); };
+  // A demo finished downloading (or the run ended): the demos folder changed.
+  let lastPos = -1;
+  const setQueue = (q) => {
+    live.queue = q; renderBanner(); paintDemoRows();
+    const pos = q?.finished ? -2 : q?.pos ?? -1;
+    if (pos !== lastPos) { lastPos = pos; loadPipe().then(paintPipe); } else paintPipe();
+  };
   // Pages re-render their rows: paint them again (paintDemoRows only touches what changed).
   let paintQueued = false;
   new MutationObserver(() => {
@@ -9707,7 +9804,12 @@ if (tauri) {
     paintQueued = true;
     requestAnimationFrame(() => { paintQueued = false; paintDemoRows(); fillAvatars(document.getElementById("view")); });
   }).observe(document.getElementById("view"), { childList: true, subtree: true });
-  const setStatus = (st) => { live.status = st; showStatus(st); renderBanner(); };
+  const setStatus = (st) => {
+    const was = live.status?.state;
+    live.status = st; showStatus(st); renderBanner();
+    // Analyzing or filming just ended: what's left changed.
+    if (was && was !== st.state && ["importing", "rendering"].includes(was)) loadPipe().then(paintPipe); else paintPipe();
+  };
   tauri.core.invoke("demo_queue_state").then(setQueue);
   tauri.event.listen("veloxify://demos", (e) => setQueue(e.payload));
   tauri.core.invoke("get_status").then(setStatus);
@@ -9729,7 +9831,7 @@ if (tauri) {
     state.details.clear();
     state.benchmarks = undefined;
     state.myStats = undefined;
-    route();
+    loadPipe().finally(route);
   };
   tauri.event.listen("veloxify://library", reload);
   tauri.event.listen("veloxify://faceit", faceitRefreshed);

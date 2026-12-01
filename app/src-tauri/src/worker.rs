@@ -264,6 +264,9 @@ impl Worker {
         // Each press of "Film now" also ends a wait after CS2 didn't open (or crashed), once:
         // `film_now` stays on until the next game, for the wait after playing.
         let mut pressed = false;
+        // A new version may read demos the last one couldn't (CS2 updates change the demo format):
+        // those are analyzed again, once.
+        self.retry_unreadable_demos();
         // Right tray color from the start (the first import can take a while).
         self.set(if system::cs2_running() { "waiting" } else { "idle" }, "Starting", 0, 0);
         loop {
@@ -306,8 +309,15 @@ impl Worker {
                 }
                 continue;
             }
-            // Get demos first, processing after: the demo queue sends Job::Now when it's done.
+            // While Get demos downloads, each demo is analyzed as soon as it's in (the match's
+            // stats show right away); filming and the rest wait until the downloads are done.
             if crate::demos::downloading(&self.app) {
+                let settings = self.settings.lock().unwrap().clone();
+                if let Some(me) = settings.steamid64.or_else(system::active_steam_user) {
+                    if self.import(&settings, me) {
+                        faceit_dirty = true;
+                    }
+                }
                 match jobs.recv_timeout(Duration::from_secs(5)) {
                     Ok(Job::Render(ids)) => pending_render.extend(ids),
                     Ok(Job::RenderClips(items)) => pending_clips.extend(items),
@@ -764,6 +774,22 @@ impl Worker {
             .collect()
     }
 
+    /// After an update, demos whose last import couldn't read them (`import.log`) are looked at
+    /// again. Once per version (`demos_retried` keeps it).
+    fn retry_unreadable_demos(&mut self) {
+        let marker = data_dir().join("demos_retried");
+        let version = env!("CARGO_PKG_VERSION");
+        if std::fs::read_to_string(&marker).is_ok_and(|v| v.trim() == version) {
+            return;
+        }
+        let unreadable: Vec<String> = import_results().into_iter().filter(|(_, why)| unreadable(why)).map(|(name, _)| name).collect();
+        if !unreadable.is_empty() {
+            vlog!("{} demo{} the last version couldn't read: analyzing again", unreadable.len(), if unreadable.len() == 1 { "" } else { "s" });
+            self.forget(&unreadable);
+        }
+        let _ = std::fs::write(&marker, version);
+    }
+
     /// Lets these demo files (names in the demos folder) be imported again.
     fn forget(&mut self, files: &[String]) {
         let before = self.seen.files.len();
@@ -787,8 +813,8 @@ impl Worker {
         let total = demos.len();
         let mut added = 0;
         for (i, (path, key)) in demos.into_iter().enumerate() {
-            if system::cs2_running() || crate::demos::downloading(&self.app) {
-                break; // the user started playing, or Get demos: stop and pick up later
+            if system::cs2_running() {
+                break; // the user started playing: stop and pick up later
             }
             self.set("importing", format!("Analyzing match {} of {}", i + 1, total), i, total);
             match ingest::add_demo(&settings.library_dir, &path, me, &policy, false) {
@@ -1053,6 +1079,89 @@ fn latest_lowlights(lib: &Path, per_match: usize) -> Vec<(String, String)> {
     out
 }
 
+/// Why each demo file wasn't imported (file name -> the last reason in `import.log`). Only
+/// skips and failures are logged, so a demo imported since may still be listed.
+fn import_results() -> std::collections::BTreeMap<String, String> {
+    parse_import_log(&std::fs::read_to_string(data_dir().join("import.log")).unwrap_or_default())
+}
+
+fn parse_import_log(text: &str) -> std::collections::BTreeMap<String, String> {
+    let mut out = std::collections::BTreeMap::new();
+    for line in text.lines() {
+        // "2026-12-01 00:17:43 <path>/1-<match>-1-1.dem.zst: skipped: demo parse failed: EntityNotFound"
+        let Some(rest) = line.get(20..) else { continue };
+        let Some(at) = DEMO_EXTS.iter().filter_map(|x| rest.find(&format!("{x}: ")).map(|i| i + x.len())).min() else { continue };
+        let name = Path::new(&rest[..at]).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        out.insert(name, rest[at + 2..].to_string());
+    }
+    out
+}
+
+/// A reason in `import.log` that means the demo couldn't be read (a newer parser may read it).
+fn unreadable(why: &str) -> bool {
+    why.contains("demo parse failed") || why.contains("failed (try")
+}
+
+/// Where Match history's three steps stand: the demo files in Veloxify's demos folder (the app
+/// matches them to FACEIT matches by name), why any couldn't be analyzed, and the highlights still
+/// to film (matches whose demo is still on disk).
+pub fn pipeline_info(lib: &Path) -> serde_json::Value {
+    let files: Vec<String> = std::fs::read_dir(crate::demos::demos_dir())
+        .map(|d| {
+            d.flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| DEMO_EXTS.iter().any(|x| n.to_lowercase().ends_with(x)))
+                .collect()
+        })
+        .unwrap_or_default();
+    let failed: serde_json::Map<String, serde_json::Value> = import_results()
+        .into_iter()
+        .filter(|(name, why)| unreadable(why) && files.contains(name))
+        .map(|(name, why)| (name, serde_json::Value::String(why.trim_start_matches("skipped: ").to_string())))
+        .collect();
+    let (highlights, matches) = pending_highlights(lib);
+    serde_json::json!({ "files": files, "failed": failed, "highlights": highlights, "highlight_matches": matches })
+}
+
+/// Each match file's highlights still to film, as last read: (file modified time, the demo's path,
+/// highlight ids). Reading every match file takes a while, so each is read again only when it
+/// changes.
+static PENDING: Mutex<Option<HashMap<String, (std::time::SystemTime, String, Vec<String>)>>> = Mutex::new(None);
+
+/// Highlights still to film (as automatic filming picks them: no clip, no error, not deleted, plus
+/// each match's play of the match) in matches whose demo is still on disk: how many, and the
+/// matches they're in, newest first.
+fn pending_highlights(lib: &Path) -> (usize, Vec<String>) {
+    let Some(index) = std::fs::read_to_string(lib.join("index.json")).ok().and_then(|t| serde_json::from_str::<Index>(&t).ok()) else {
+        return (0, vec![]);
+    };
+    let curation = cs2hl_core::curation::Curation::load(lib);
+    let mut cache = PENDING.lock().unwrap();
+    let cache = cache.get_or_insert_with(HashMap::new);
+    let mut ids: Vec<(i64, &str)> = index.matches.iter().map(|m| (m.played_ts, m.id.as_str())).collect();
+    ids.sort_by_key(|(ts, _)| std::cmp::Reverse(*ts));
+    let (mut total, mut matches) = (0, vec![]);
+    for (_, id) in ids {
+        let path = lib.join("matches").join(format!("{id}.json"));
+        let Ok(mtime) = std::fs::metadata(&path).and_then(|m| m.modified()) else { continue };
+        if cache.get(id).is_none_or(|(t, _, _)| *t != mtime) {
+            let Some(m) = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str::<MatchEntry>(&t).ok()) else { continue };
+            let mut todo: Vec<String> = m.highlights.iter().filter(|h| h.clip.is_none() && h.render_error.is_none()).map(|h| h.id.clone()).collect();
+            if let Some(p) = m.potm.as_ref().filter(|p| p.clip.is_none() && p.render_error.is_none() && !m.highlights.iter().any(|h| h.id == p.id)) {
+                todo.push(p.id.clone());
+            }
+            cache.insert(id.to_string(), (mtime, m.demo_path.clone(), todo));
+        }
+        let (_, demo, todo) = &cache[id];
+        let n = todo.iter().filter(|h| curation.auto_render(h)).count();
+        if n > 0 && Path::new(demo).exists() {
+            total += n;
+            matches.push(id.to_string());
+        }
+    }
+    (total, matches)
+}
+
 /// Why a demo wasn't imported, appended to `import.log` in the app's data folder.
 fn log_import(path: &Path, what: &str) {
     use std::io::Write as _;
@@ -1105,5 +1214,24 @@ pub fn refresh_faceit(settings: &Settings, me: u64, light: bool, asked: bool) ->
             let _ = f.save(lib);
             (true, Some(e.to_string()))
         }
+    }
+}
+
+#[cfg(test)]
+mod import_log_tests {
+    #[test]
+    fn reads_the_last_reason_per_demo() {
+        let log = r"2026-11-13 03:23:58 C:\Users\x\AppData\Local\Veloxify\demos\1-4e4b5c33-2f07-1-1.dem.zst: skipped: demo parse failed: VectorResizeFailure
+2026-11-13 04:26:49 C:\demos\match730_003853561378002436175_0709661758_404.dem.bz2: failed (try 1 of 3): busy
+2026-12-01 00:17:43 C:\Users\x\AppData\Local\Veloxify\demos\1-4e4b5c33-2f07-1-1.dem.zst: skipped: demo parse failed: EntityNotFound
+2026-12-01 00:17:44 C:\demos\old.dem: skipped: not a competitive match
+short line
+";
+        let r = super::parse_import_log(log);
+        assert_eq!(r["1-4e4b5c33-2f07-1-1.dem.zst"], "skipped: demo parse failed: EntityNotFound");
+        assert_eq!(r["match730_003853561378002436175_0709661758_404.dem.bz2"], "failed (try 1 of 3): busy");
+        assert_eq!(r["old.dem"], "skipped: not a competitive match");
+        assert!(super::unreadable(&r["1-4e4b5c33-2f07-1-1.dem.zst"]));
+        assert!(!super::unreadable(&r["old.dem"]));
     }
 }

@@ -198,7 +198,8 @@ fn render(args: &[String]) -> Result<()> {
         });
     }
     batch::render(&lib, index.me.parse()?, profile, &work, scope, limit, abort, &mut |e| match e {
-        Event::Plan { total } => t(&format!("{total} highlights to render")),
+        Event::Plan { total, .. } => t(&format!("{total} highlights to render")),
+        Event::Filming { title } => t(&format!("filming {title}")),
         Event::Rendered { title, clip_s, took_s, .. } => t(&format!("rendered {title} ({clip_s:.0}s clip in {took_s:.0}s)")),
         Event::Failed { title, error, .. } => t(&format!("failed {title}: {error}")),
         Event::Done { rendered, minutes } => t(&format!("rendered {rendered} highlights in {minutes:.1} min")),

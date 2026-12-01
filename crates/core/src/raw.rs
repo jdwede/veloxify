@@ -54,6 +54,10 @@ fn run(demo: &[u8], configure: impl FnOnce(&mut ParserInputs)) -> Result<DemoOut
         wanted_ticks: vec![],
         parse_projectiles: false,
         parse_grenades: false,
+        // Parser options added upstream (Nov 2026), off as before: weapons lying on the ground,
+        // array props as lists in parse_grenades/parse_weapons.
+        parse_weapons: false,
+        vector_props_as_lists: false,
         only_header: false,
         list_props: false,
         only_convars: false,

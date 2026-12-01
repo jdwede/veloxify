@@ -485,6 +485,27 @@ fn get_demos(app: tauri::AppHandle, state: State<AppState>, match_ids: Vec<Strin
     Ok(())
 }
 
+/// Where Match history's three steps stand (demos on disk, why any couldn't be analyzed,
+/// highlights still to film): see `worker::pipeline_info`.
+#[tauri::command]
+async fn pipeline_info(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
+    let lib = state.settings.lock().unwrap().library_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || worker::pipeline_info(&lib)).await.map_err(|e| e.to_string())
+}
+
+/// Analyze matches: these FACEIT matches' downloaded demos are analyzed now (again, even if an
+/// earlier try couldn't read them), before anything is filmed.
+#[tauri::command]
+fn analyze_demos(state: State<AppState>, match_ids: Vec<String>) {
+    let files: Vec<String> = std::fs::read_dir(demos::demos_dir())
+        .map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| !n.ends_with(".part")).collect())
+        .unwrap_or_default();
+    let files: Vec<String> = files.into_iter().filter(|n| match_ids.iter().any(|id| n.starts_with(&format!("{id}-")))).collect();
+    if !files.is_empty() {
+        let _ = state.jobs.lock().unwrap().send(Job::Import(files));
+    }
+}
+
 /// Opens Veloxify's FACEIT window to sign in (once). Async: creating a window from a main-thread
 /// command deadlocks on Windows.
 #[tauri::command]
@@ -905,6 +926,8 @@ fn main() {
             process_now,
             stop_rendering,
             render_matches,
+            pipeline_info,
+            analyze_demos,
             copy_for_discord,
             resume_filming,
             show_in_folder,
