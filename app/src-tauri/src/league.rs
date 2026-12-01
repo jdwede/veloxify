@@ -685,4 +685,24 @@ mod tests {
         assert!(!super::is_league("North America 5V5 Queue"));
         assert!(!super::is_league("Super Match"));
     }
+
+    /// Reads the league from FACEIT for the library in VELOXIFY_LIB (nothing is written):
+    /// `VELOXIFY_LIB=<library> cargo test -p veloxify live_league -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn live_league() {
+        let lib = std::path::PathBuf::from(std::env::var("VELOXIFY_LIB").expect("VELOXIFY_LIB"));
+        let v = super::fetch(&lib).expect("league");
+        let stage = |s: &serde_json::Value| format!("{} {}-{}", s["stage_name"].as_str().unwrap_or("?"), s["wins"].as_str().unwrap_or("?"), s["losses"].as_str().unwrap_or("?"));
+        println!("stages: {:?}", v["stages"].as_array().unwrap().iter().map(stage).collect::<Vec<_>>());
+        println!("stats from: {}  standings: {}  players: {}", stage(&v["stats_stage"]), v["standings"].as_array().unwrap().len(), v["players"].as_array().unwrap().len());
+        for (k, list) in [("finished", &v["finished"]), ("scheduled", &v["scheduled"])] {
+            for m in list.as_array().unwrap() {
+                let names: Vec<&str> = m["factions"].as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap_or("?")).collect();
+                println!("{k} {} {} {:?}", m["stage"].as_str().unwrap_or("?"), m["scheduled_time"].as_str().unwrap_or("?"), names);
+            }
+        }
+        assert!(!v["standings"].as_array().unwrap().is_empty());
+        assert!(!v["players"].as_array().unwrap().is_empty());
+    }
 }
