@@ -658,7 +658,7 @@ dependencies = [
 
 [[package]]
 name = "cs2hl-capture"
-version = "0.4.20"
+version = "0.4.21"
 dependencies = [
  "anyhow",
  "hound",
@@ -669,7 +669,7 @@ dependencies = [
 
 [[package]]
 name = "cs2hl-cli"
-version = "0.4.20"
+version = "0.4.21"
 dependencies = [
  "anyhow",
  "chrono",
@@ -681,7 +681,7 @@ dependencies = [
 
 [[package]]
 name = "cs2hl-core"
-version = "0.4.20"
+version = "0.4.21"
 dependencies = [
  "ahash",
  "anyhow",
@@ -696,7 +696,7 @@ dependencies = [
 
 [[package]]
 name = "cs2hl-render"
-version = "0.4.20"
+version = "0.4.21"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4654,7 +4654,7 @@ dependencies = [
 
 [[package]]
 name = "veloxify"
-version = "0.4.20"
+version = "0.4.21"
 dependencies = [
  "anyhow",
  "chrono",

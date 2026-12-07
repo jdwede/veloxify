@@ -1120,7 +1120,9 @@ pub fn pipeline_info(lib: &Path) -> serde_json::Value {
         .map(|(name, why)| (name, serde_json::Value::String(why.trim_start_matches("skipped: ").to_string())))
         .collect();
     let (highlights, matches) = pending_highlights(lib);
-    serde_json::json!({ "files": files, "failed": failed, "highlights": highlights, "highlight_matches": matches })
+    let counts: serde_json::Map<String, serde_json::Value> = matches.iter().map(|(id, n)| (id.clone(), (*n).into())).collect();
+    let matches: Vec<&String> = matches.iter().map(|(id, _)| id).collect();
+    serde_json::json!({ "files": files, "failed": failed, "highlights": highlights, "highlight_matches": matches, "highlight_counts": counts })
 }
 
 /// Each match file's highlights still to film, as last read: (file modified time, the demo's path,
@@ -1130,8 +1132,8 @@ static PENDING: Mutex<Option<HashMap<String, (std::time::SystemTime, String, Vec
 
 /// Highlights still to film (as automatic filming picks them: no clip, no error, not deleted, plus
 /// each match's play of the match) in matches whose demo is still on disk: how many, and the
-/// matches they're in, newest first.
-fn pending_highlights(lib: &Path) -> (usize, Vec<String>) {
+/// matches they're in with how many each, newest first.
+fn pending_highlights(lib: &Path) -> (usize, Vec<(String, usize)>) {
     let Some(index) = std::fs::read_to_string(lib.join("index.json")).ok().and_then(|t| serde_json::from_str::<Index>(&t).ok()) else {
         return (0, vec![]);
     };
@@ -1156,7 +1158,7 @@ fn pending_highlights(lib: &Path) -> (usize, Vec<String>) {
         let n = todo.iter().filter(|h| curation.auto_render(h)).count();
         if n > 0 && Path::new(demo).exists() {
             total += n;
-            matches.push(id.to_string());
+            matches.push((id.to_string(), n));
         }
     }
     (total, matches)

@@ -227,6 +227,7 @@ const ICONS = {
   star: '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2.5l2.9 6.1 6.6.8-4.9 4.6 1.3 6.6L12 17.3l-5.9 3.3 1.3-6.6-4.9-4.6 6.6-.8z"/></svg>',
   download: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11m0 0l-4.5-4.5M12 15l4.5-4.5M5 19h14"/></svg>',
   external: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/></svg>',
+  record: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="6.5" width="13" height="11" rx="2"/><path d="M15.5 10.5l6-3.5v10l-6-3.5z"/><circle cx="9" cy="12" r="2" fill="currentColor" stroke="none"/></svg>',
   rating: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M12 12l4-4" stroke-linecap="round"/></svg>',
 };
 // Whether a lineup gets its video on its own (one of each map's most thrown, as chosen in Settings).
@@ -260,7 +261,7 @@ let pipeLoading = null;
 function loadPipe() {
   if (!tauri) return Promise.resolve(null);
   return (pipeLoading ||= tauri.core.invoke("pipeline_info")
-    .then((p) => (state.pipe = p))
+    .then((p) => { for (const id in filmClicked) if (!p.highlight_counts?.[id]) delete filmClicked[id]; return (state.pipe = p); })
     .catch(() => (state.pipe ||= { files: [], failed: {}, highlights: 0, highlight_matches: [] }))
     .finally(() => { pipeLoading = null; }));
 }
@@ -286,6 +287,26 @@ function filmHighlights() {
   pipeClicked.film = Date.now();
   paintPipe();
 }
+// One match's highlights still to film (as Record highlights counts them), and filming just them.
+const filmCount = (id) => state.pipe?.highlight_counts?.[id] || 0;
+const filmClicked = {};
+// Asked stays until the match has nothing left to film (or 10 minutes, if filming it failed).
+const filmAsked = (id) => Date.now() - (filmClicked[id] || 0) < 600e3;
+function filmMatch(id, btn) {
+  if (!id || !tauri) return;
+  tauri.core.invoke("render_matches", { ids: [id] });
+  filmClicked[id] = Date.now();
+  if (btn) { btn.disabled = true; btn.classList.add("asked"); btn.title = "Asked: Veloxify films this match's highlights next (after any demos it's analyzing)"; }
+}
+// A match's own Record button (match rows, its Highlights page).
+const filmMatchButton = (id, cls = "sqbtn rec") => {
+  const n = filmCount(id);
+  if (!tauri || !n) return "";
+  const asked = filmAsked(id);
+  return cls.startsWith("sqbtn")
+    ? `<button class="${cls}${asked ? " asked" : ""}" data-act="record" ${asked ? "disabled" : ""} title="${asked ? "Asked: films next" : `Record this match's ${n} highlight${n === 1 ? "" : "s"} not filmed yet (uses CS2)`}">${ICONS.record}</button>`
+    : `<button class="${cls}" data-film-match="${esc(id)}" ${asked ? "disabled" : ""}>${ICONS.record} ${asked ? "Asked: films next" : `Record ${n} highlight${n === 1 ? "" : "s"}`}</button>`;
+};
 // The strip on Match history: each step with what's left, its button, and why something's stuck.
 function pipelineHtml() {
   const p = state.pipe;
@@ -330,6 +351,8 @@ function paintPipe() {
 document.addEventListener("click", (e) => {
   if (e.target.closest("[data-analyze]")) { e.stopPropagation(); analyzeDemos(toAnalyze(state.all)); }
   if (e.target.closest("[data-film-highlights]")) { e.stopPropagation(); filmHighlights(); }
+  const fm = e.target.closest("[data-film-match]");
+  if (fm) { e.stopPropagation(); filmMatch(fm.dataset.filmMatch, fm); fm.innerHTML = `${ICONS.record} Asked: films next`; }
 });
 const demoButton = (ids, cls = "btn") =>
   ids.length ? `<button class="${cls}" data-get-demos="${esc(ids.join(","))}">${ICONS.download} Get ${ids.length === 1 ? "the demo" : `${ids.length} demos`}</button>` : "";
@@ -3637,12 +3660,13 @@ async function renderReplayTab(body, m, id) {
 
 async function renderHighlights(body, ids) {
   // Only you (and players you opted in) have highlights; everyone else is stats-only.
+  if (!state.pipe) await loadPipe();
   const groups = [];
   for (const id of ids) {
     const m = await loadMatch(id, true); // clips appear while the renderer works
     const names = new Map(m.players.map((p) => [p.steamid, p.name]));
     const list = m.highlights.map((h) => ({ ...h, name: names.get(h.player), match: m }));
-    if (list.length) groups.push({ m, list });
+    if (list.length) groups.push({ id, m, list });
   }
   state.playlist = groups.flatMap((g) => g.list.filter((h) => h.clip));
   if (!groups.length) { body.innerHTML = `<div class="empty">No highlights detected.</div>`; return; }
@@ -3654,13 +3678,14 @@ async function renderHighlights(body, ids) {
     }, 5000);
   }
   body.innerHTML = `
-    ${groups.map(({ m, list }) => `
+    ${groups.map(({ id, m, list }) => `
       <div class="hl-group">
         ${ids.length > 1 ? `<div class="h2">${esc(mapName(m.map))} · ${m.score_mine}-${m.score_theirs} · ${fmtTime(m.played_at)}</div>` : ""}
+        ${filmCount(id) ? `<div class="hl-film"><span>${filmCount(id)} highlight${filmCount(id) === 1 ? "" : "s"} not filmed yet</span>${filmMatchButton(id, "btn primary small")}</div>` : ""}
         <div class="hl-grid">${list.map((h) => `
           <div class="hl-card ${h.clip ? "" : "pending"}" data-hl="${esc(h.id)}" ${clipAttr(h)}>
             <div class="hl-thumb" style="--map-bg:${mapColor(m.map)};${h.thumb ? `background-image:url('${assetUrl(h.thumb)}')` : ""}">
-              ${h.clip ? `<span class="play">▶</span>` : `<span class="state">${h.render_error ? esc(h.render_error) : "Rendering…"}</span>`}
+              ${h.clip ? `<span class="play">▶</span>` : `<span class="state">${h.render_error ? esc(h.render_error) : live.status?.state === "rendering" || filmAsked(id) ? "Rendering…" : "Not filmed yet"}</span>`}
               <span class="dur">${fmtClip(h.duration_s)}</span>
             </div>
             <div class="hl-info">
@@ -7705,7 +7730,7 @@ function historyRow(r, cols) {
     }
   };
   const actions = r.demo
-    ? `<button class="sqbtn ${r.hl ? "hl" : "dim"}" data-act="hl" title="${r.hl ? `${r.hl} highlight${r.hl === 1 ? "" : "s"}` : "No highlights in this match"}">${ICONS.star}${r.hl}</button>`
+    ? `${filmMatchButton(r.id)}<button class="sqbtn ${r.hl ? "hl" : "dim"}" data-act="hl" title="${r.hl ? `${r.hl} highlight${r.hl === 1 ? "" : "s"}` : "No highlights in this match"}">${ICONS.star}${r.hl}</button>`
     : demoFileOf(r.room) ? (unreadableWhy(r.room)
       ? `<button class="sqbtn dl-failed" data-act="analyze" title="Downloaded, but the demo couldn't be read last time (${esc(unreadableWhy(r.room))}). Click to try again.">${ICONS.cross}</button>`
       : `<button class="sqbtn dl-done" data-act="analyze" title="Downloaded, not analyzed yet. Click to analyze it now.">${ICONS.check}</button>`)
@@ -7772,6 +7797,7 @@ function renderMatchHistory(view) {
     if (act === "room") return openFaceitRoom(row.dataset.room);
     if (act === "demo") return getDemos([row.dataset.room]);
     if (act === "analyze") return analyzeDemos([row.dataset.room]);
+    if (act === "record") return filmMatch(row.dataset.id, e.target.closest("[data-act]"));
     if (!row.dataset.href) return;
     location.hash = act === "hl" ? `${row.dataset.href}/highlights` : row.dataset.href;
   }));
@@ -8125,6 +8151,7 @@ async function renderSession(view, date, idx) {
     if (act === "room") return openFaceitRoom(row.dataset.room);
     if (act === "demo") return getDemos([row.dataset.room]);
     if (act === "analyze") return analyzeDemos([row.dataset.room]);
+    if (act === "record") return filmMatch(row.dataset.id, e.target.closest("[data-act]"));
     location.hash = act === "hl" ? `${row.dataset.href}/highlights` : row.dataset.href;
   }));
 }
