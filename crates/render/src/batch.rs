@@ -80,6 +80,41 @@ fn save(path: &Path, m: &MatchEntry) -> Result<()> {
     Ok(())
 }
 
+/// Recordings that didn't start were saved as the clip's own failure before 0.4.22, which kept
+/// those clips (and their match's Record button) from being filmed again. Clears those errors in
+/// match files and lineup videos: how many.
+pub fn clear_capture_errors(lib: &Path) -> usize {
+    const NOT_STARTED: &str = "capture never started";
+    let bad = |e: &mut Option<String>| {
+        let hit = e.as_deref().is_some_and(|e| e.starts_with(NOT_STARTED));
+        if hit {
+            *e = None;
+        }
+        hit as usize
+    };
+    let mut n = 0;
+    for entry in std::fs::read_dir(lib.join("matches")).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.extension().is_none_or(|x| x != "json") || !std::fs::read_to_string(&path).is_ok_and(|t| t.contains(NOT_STARTED)) {
+            continue;
+        }
+        let Ok(mut m) = load(&path) else { continue };
+        let k = m.highlights.iter_mut().map(|h| bad(&mut h.render_error)).sum::<usize>()
+            + m.lowlights.iter_mut().map(|l| bad(&mut l.render_error)).sum::<usize>()
+            + m.potm.as_mut().map_or(0, |p| bad(&mut p.render_error));
+        if k > 0 && save(&path, &m).is_ok() {
+            n += k;
+        }
+    }
+    let mut clips = load_lineup_clips(lib);
+    let before = clips.len();
+    clips.retain(|_, c| c.clip.is_some() || !c.error.as_deref().is_some_and(|e| e.starts_with(NOT_STARTED)));
+    if clips.len() < before && save_lineup_clips(lib, &clips).is_ok() {
+        n += before - clips.len();
+    }
+    n
+}
+
 /// Highlight ids still to render in `scope`, in render order: (match id, highlight id).
 pub fn plan(lib: &Path, scope: &Scope) -> Result<Vec<(String, String)>> {
     retry_crashing_demos(lib);
@@ -195,6 +230,9 @@ pub fn render(
     // Frozen recordings in a row: CS2 isn't drawing (monitor off...), so stop rather than go on.
     let mut frozen_streak = 0;
     let mut not_drawing = false;
+    // Recordings that didn't start, in a row (see CaptureNotStarted): twice and filming stops.
+    let mut capture_streak = 0;
+    let mut capture_failed: Option<anyhow::Error> = None;
     // CS2 crashes in a row.
     let mut crashes = 0;
     // Demos set aside in a row for crashing CS2 as it opens them.
@@ -403,12 +441,22 @@ pub fn render(
                 }
                 rendered += 1;
                 frozen_streak = 0;
+                capture_streak = 0;
                 crashes = 0;
                 on(Event::Rendered { match_id: mid.clone(), title, clip_s: duration, took_s: ts.elapsed().as_secs_f64() });
             }
             Err(e) if e.downcast_ref::<Aborted>().is_some() => {
                 stopped = true;
                 break;
+            }
+            Err(e) if e.downcast_ref::<crate::session::CaptureNotStarted>().is_some() => {
+                // Not a failure of this clip either: it's recorded again next time.
+                on(Event::Log(format!("{title}: {e}")));
+                capture_streak += 1;
+                if capture_streak >= 2 {
+                    capture_failed = Some(e);
+                    break;
+                }
             }
             Err(e) if e.downcast_ref::<crate::assemble::Frozen>().is_some() => {
                 // Not a failure of this clip: it's recorded again next time.
@@ -456,6 +504,9 @@ pub fn render(
     let _ = std::fs::remove_dir_all(&demos);
     if not_drawing {
         return Err(crate::session::NotDrawing.into());
+    }
+    if let Some(e) = capture_failed {
+        return Err(e.context("Veloxify couldn't record CS2's window twice in a row"));
     }
     if stopped {
         on(Event::Stopped { rendered, wants_cs2 });
@@ -1086,6 +1137,9 @@ pub fn render_lineups(
     let mut queue: Vec<(Job, usize, String)> = jobs.into_iter().map(|j| (j, 0, String::new())).collect();
     let mut frozen_streak = 0;
     let mut not_drawing = false;
+    // Recordings that didn't start, in a row (see CaptureNotStarted): twice and filming stops.
+    let mut capture_streak = 0;
+    let mut capture_failed: Option<anyhow::Error> = None;
     // CS2 crashes in a row: twice and CS2 isn't going to film right now (the worker waits).
     let mut crashes = 0;
     'passes: for _pass in 0..4 {
@@ -1098,6 +1152,7 @@ pub fn render_lineups(
         if let Some(k) = job.tries.iter().skip(idx).position(|t| Some(t.match_id.as_str()) == loaded.as_deref()) {
             job.tries.swap(idx, idx + k);
         }
+        let mut again = false;
         for o in job.tries.iter().skip(idx).take(1) {
             if unplayable.contains(&o.match_id) || failed_loads.contains(&o.match_id) || when(&o.match_id).is_none_or(|ts| ts <= cutoff) {
                 continue;
@@ -1288,6 +1343,7 @@ pub fn render_lineups(
                     save_lineup_clips(lib, &clips)?;
                     rendered += 1;
                     frozen_streak = 0;
+                    capture_streak = 0;
                     crashes = 0;
                     on(Event::Rendered { match_id: o.match_id.clone(), title: job.title.clone(), clip_s: lead + hold, took_s: ts.elapsed().as_secs_f64() });
                     drain(on);
@@ -1296,6 +1352,16 @@ pub fn render_lineups(
                 Err(e) if e.downcast_ref::<Aborted>().is_some() => {
                     stopped = true;
                     break 'passes;
+                }
+                Err(e) if e.downcast_ref::<crate::session::CaptureNotStarted>().is_some() => {
+                    // Not this throw's fault: the lineup isn't marked, and twice in a row stops.
+                    on(Event::Log(format!("{} from {}: {e}", job.title, o.match_id)));
+                    capture_streak += 1;
+                    if capture_streak >= 2 {
+                        capture_failed = Some(e);
+                        break 'passes;
+                    }
+                    again = true;
                 }
                 Err(e) => {
                     last_error = if e.downcast_ref::<WrongPov>().is_some() { "CS2's camera wouldn't stay on the thrower.".into() } else { e.to_string() };
@@ -1319,6 +1385,11 @@ pub fn render_lineups(
                     }
                 }
             }
+        }
+        // The same throw again in the next pass (its recording didn't start).
+        if again {
+            next.push((job, idx, last_error));
+            continue;
         }
         if idx + 1 < job.tries.len().min(4) {
             next.push((job, idx + 1, last_error));
@@ -1345,6 +1416,9 @@ pub fn render_lineups(
     let _ = std::fs::remove_dir_all(&demos);
     if not_drawing {
         return Err(crate::session::NotDrawing.into());
+    }
+    if let Some(e) = capture_failed {
+        return Err(e.context("Veloxify couldn't record CS2's window twice in a row"));
     }
     if stopped {
         on(Event::Stopped { rendered, wants_cs2 });

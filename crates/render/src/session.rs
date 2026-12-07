@@ -138,6 +138,17 @@ impl std::error::Error for DemoIncompatible {}
 /// off, the PC locked...). The batch stops instead of trying all night.
 #[derive(Debug)]
 pub struct NotDrawing;
+
+/// Recording CS2's window didn't start (CS2 minimized, the video encoder refusing...). Not the
+/// clip's fault: it isn't marked as failed, and the batch stops if it happens again.
+#[derive(Debug)]
+pub struct CaptureNotStarted(pub String);
+impl std::fmt::Display for CaptureNotStarted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "capture never started: {}", self.0)
+    }
+}
+impl std::error::Error for CaptureNotStarted {}
 impl std::fmt::Display for NotDrawing {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("CS2 stopped drawing while Veloxify was filming (is the monitor off?). Filming carries on when you're back at the PC")
@@ -261,6 +272,10 @@ pub fn silent_device(preferred: &str) -> Option<(String, String)> {
 static PREVIEW: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 pub fn set_preview(path: Option<PathBuf>) {
+    // A picture left by a run that was cut short (the PC shut down) isn't this run's.
+    if let Some(p) = &path {
+        let _ = std::fs::remove_file(p);
+    }
     let old = std::mem::replace(&mut *PREVIEW.lock().unwrap(), path);
     if let Some(old) = old {
         let _ = std::fs::remove_file(old);
@@ -370,6 +385,16 @@ impl Renderer {
             std::thread::sleep(Duration::from_millis(50).min(end.saturating_duration_since(Instant::now())));
         }
         self.check()
+    }
+
+    /// Restores CS2's window before recording if something minimized it, and gives it a moment
+    /// to draw at full size again.
+    fn unminimize(&self) -> Result<()> {
+        if window::unminimize() {
+            (self.log)("CS2's window was minimized: restored it");
+            self.pause(Duration::from_millis(800))?;
+        }
+        Ok(())
     }
 
     /// Waits for a console line, checking for a stop every 200 ms and for CS2 having stopped
@@ -680,6 +705,7 @@ impl Renderer {
                     return Err(WrongPov.into());
                 }
                 let video = tmp.join(format!("part{i}.mp4"));
+                self.unminimize()?;
                 let opts = CaptureOptions {
                     window_title: window::TITLE.into(),
                     out: video.display().to_string(),
@@ -696,7 +722,7 @@ impl Renderer {
                 if rx.recv_timeout(Duration::from_secs(10)).is_err() {
                     let res = capture.join().map_err(|_| anyhow!("capture thread panicked"))?;
                     self.check()?;
-                    bail!("capture never started: {:?}", res.err());
+                    return Err(CaptureNotStarted(format!("{:?}", res.err())).into());
                 }
                 vc.send("demo_resume");
                 let outcome = capture.join().map_err(|_| anyhow!("capture thread panicked"))??;
@@ -772,6 +798,7 @@ impl Renderer {
             let flight_s = (shot.pop_tick - shot.throw_tick).max(1) as f64 / TICKRATE;
             let seconds = SETTLE_S + shot.lead_s + flight_s + shot.hold_s;
             let video = tmp.join("lineup.mp4");
+            self.unminimize()?;
             let opts = CaptureOptions {
                 window_title: window::TITLE.into(),
                 out: video.display().to_string(),
@@ -788,7 +815,7 @@ impl Renderer {
             if rx.recv_timeout(Duration::from_secs(10)).is_err() {
                 let res = capture.join().map_err(|_| anyhow!("capture thread panicked"))?;
                 self.check()?;
-                bail!("capture never started: {:?}", res.err());
+                return Err(CaptureNotStarted(format!("{:?}", res.err())).into());
             }
             vc.send("demo_resume");
             let t0 = Instant::now();

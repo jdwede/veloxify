@@ -4,7 +4,7 @@ use windows::core::{w, BOOL};
 use windows::Win32::Foundation::{HWND, LPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowW, GetClassNameW, GetDlgItemTextW, GetForegroundWindow, GetShellWindow, GetWindowTextW, GetSystemMetrics,
-    GetWindowThreadProcessId, IsWindow, IsWindowVisible, SetForegroundWindow, SetWindowPos, HWND_BOTTOM, SM_CXVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, ShowWindow, SW_SHOWNOACTIVATE, SetForegroundWindow, SetWindowPos, HWND_BOTTOM, SM_CXVIRTUALSCREEN, SM_XVIRTUALSCREEN,
     SWP_NOACTIVATE, SWP_NOSIZE,
 };
 
@@ -86,6 +86,21 @@ pub fn set_foreground(h: HWND) {
     unsafe {
         let _ = SetForegroundWindow(h);
     }
+}
+
+/// Puts CS2's window back if it was minimized (Show desktop, Win+M...): minimized, Windows hands
+/// the capture a 160x28 window and nothing can be recorded. Parked off-screen again, unactivated.
+/// Whether it was minimized.
+pub fn unminimize() -> bool {
+    let Some(h) = cs2_window() else { return false };
+    if !unsafe { IsIconic(h) }.as_bool() {
+        return false;
+    }
+    unsafe {
+        let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+    }
+    park_offscreen();
+    true
 }
 
 /// Moves CS2 past the right edge of the virtual desktop without activating it. Windows Graphics

@@ -7616,9 +7616,11 @@ function editHistCols(btn, rerender) {
     onReset: () => { try { localStorage.removeItem("veloxify.historyCols"); } catch (err) { /* nothing saved */ } rerender(); },
   });
 }
-const histTemplate = (cols) => `${cols.map((k) => HIST_COLS.find((c) => c[0] === k)[2]).join(" ")} 96px`;
+// The row buttons' column: wider when some match has a Record button too (record, ★ n, FACEIT room).
+const histActW = () => (Object.keys(state.pipe?.highlight_counts || {}).length && tauri ? 140 : 96);
+const histTemplate = (cols) => `${cols.map((k) => HIST_COLS.find((c) => c[0] === k)[2]).join(" ")} ${histActW()}px`;
 // The narrowest a row can be: with many columns the list scrolls sideways, every row as wide.
-const histMinWidth = (cols) => sum(cols.map((k) => parseInt(/(\d+)px/.exec(HIST_COLS.find((c) => c[0] === k)[2])[1], 10))) + 96 + 12 * cols.length + 28;
+const histMinWidth = (cols) => sum(cols.map((k) => parseInt(/(\d+)px/.exec(HIST_COLS.find((c) => c[0] === k)[2])[1], 10))) + histActW() + 12 * cols.length + 28;
 const histGridStyle = (cols) => `grid-template-columns:${histTemplate(cols)};min-width:${histMinWidth(cols)}px`;
 
 // A match's value in a column, for sorting the list by it (null: no data, always last).

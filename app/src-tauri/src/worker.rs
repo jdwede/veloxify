@@ -267,6 +267,12 @@ impl Worker {
         // A new version may read demos the last one couldn't (CS2 updates change the demo format):
         // those are analyzed again, once.
         self.retry_unreadable_demos();
+        // Clips whose recording never started (CS2 minimized) weren't their fault: film them again.
+        let lib = self.settings.lock().unwrap().library_dir.clone();
+        match cs2hl_render::batch::clear_capture_errors(&lib) {
+            0 => {}
+            n => vlog!("{n} clips whose recording never started: they'll be filmed again"),
+        }
         // Right tray color from the start (the first import can take a while).
         self.set(if system::cs2_running() { "waiting" } else { "idle" }, "Starting", 0, 0);
         loop {

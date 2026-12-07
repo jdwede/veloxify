@@ -313,12 +313,13 @@ table.sb { width: 100%; border-collapse: separate; border-spacing: 0; font-varia
 .ml-map img, .ml-map .noicon { width: 24px; height: 24px; flex: none; }
 .ml-map .noicon { border-radius: 50%; background: var(--chip); }
 .ml-actions { display: flex; gap: 6px; justify-content: flex-end; }
+.ml-actions .sqbtn { flex: none; }
 .sqbtn {
   height: 32px; min-width: 32px; padding: 0 8px; border-radius: var(--radius-sm); border: 1px solid var(--line-2); background: transparent;
   display: inline-flex; align-items: center; justify-content: center; gap: 5px; cursor: pointer; color: var(--text); font-weight: 700; font-size: 13px;
 }
 .sqbtn:hover { background: var(--row-hi); border-color: #4a4a4a; }
-.sqbtn svg { width: 15px; height: 15px; }
+.sqbtn svg { width: 15px; height: 15px; flex: none; }
 .sqbtn.hl { color: var(--gold); }
 .sqbtn.dim { color: var(--faint); }
 .sqbtn.rec { color: var(--accent); }
@@ -740,8 +741,9 @@ input[type=color] { width: 44px; height: 30px; padding: 2px; background: var(--r
 .mp-hero { position: relative; isolation: isolate; overflow: hidden; }
 .mp-hero::before { content: ""; position: absolute; inset: -24px; z-index: -2; background: var(--shot) center 40% / cover no-repeat; filter: blur(6px) saturate(0.95); opacity: 0.8; }
 .mp-hero::after { content: ""; position: absolute; inset: 0; z-index: -1; background: linear-gradient(90deg, rgba(10, 10, 10, 0.78) 0%, rgba(10, 10, 10, 0.4) 55%, rgba(10, 10, 10, 0.2) 100%), linear-gradient(transparent 55%, rgba(10, 10, 10, 0.6)); }
-.mp-tabs { grid-column: 1 / -1; display: flex; flex-wrap: nowrap; overflow-x: auto; scrollbar-width: thin; margin: 16px -14px 0; }
-.mp-tabs a { flex: none; padding: 12px clamp(4px, 0.5vw, 11px); font-weight: 600; font-size: clamp(11px, 1vw, 13.5px); color: var(--muted); border-bottom: 2px solid transparent; white-space: nowrap; }
+/* Every tab always shown whole: a second row when they don't fit on one (no sideways scrolling). */
+.mp-tabs { grid-column: 1 / -1; display: flex; flex-wrap: wrap; margin: 16px -14px 0; }
+.mp-tabs a { flex: none; padding: 10px 10px; font-weight: 600; font-size: 13px; color: var(--muted); border-bottom: 2px solid transparent; white-space: nowrap; }
 .mp-tabs a:hover { color: var(--text); }
 .mp-tabs a.active { color: var(--accent); border-bottom-color: var(--accent); }
 .mp-board-wrap { overflow-x: hidden; }
