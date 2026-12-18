@@ -401,6 +401,32 @@ impl Renderer {
         self.check()
     }
 
+    /// Starts recording CS2's window and waits for its first picture (the screen turned on and
+    /// the window restored first). Windows sometimes refuses a capture for a moment ("Element not
+    /// found", the encoder not ready): that's tried once more after a short wait.
+    fn start_capture(&self, opts: &CaptureOptions) -> Result<std::thread::JoinHandle<Result<cs2hl_capture::CaptureOutcome>>> {
+        let mut tries = 0;
+        loop {
+            tries += 1;
+            self.unminimize()?;
+            let (tx, rx) = std::sync::mpsc::channel();
+            let o2 = opts.clone();
+            let capture = std::thread::spawn(move || record_window(&o2, Some(tx)));
+            if rx.recv_timeout(Duration::from_secs(10)).is_ok() {
+                return Ok(capture);
+            }
+            let res = capture.join().map_err(|_| anyhow!("capture thread panicked"))?;
+            self.check()?;
+            let why = format!("{:?}", res.err());
+            if tries < 2 {
+                (self.log)(&format!("recording didn't start ({why}); trying again"));
+                self.pause(Duration::from_secs(3))?;
+                continue;
+            }
+            return Err(CaptureNotStarted(why).into());
+        }
+    }
+
     /// Restores CS2's window before recording if something minimized it, and gives it a moment
     /// to draw at full size again.
     fn unminimize(&self) -> Result<()> {
@@ -724,7 +750,6 @@ impl Renderer {
                     return Err(WrongPov.into());
                 }
                 let video = tmp.join(format!("part{i}.mp4"));
-                self.unminimize()?;
                 let opts = CaptureOptions {
                     window_title: window::TITLE.into(),
                     out: video.display().to_string(),
@@ -735,14 +760,7 @@ impl Renderer {
                     abort: Some(self.abort.clone()),
                     preview: preview_path(),
                 };
-                let (tx, rx) = std::sync::mpsc::channel();
-                let o2 = opts.clone();
-                let capture = std::thread::spawn(move || record_window(&o2, Some(tx)));
-                if rx.recv_timeout(Duration::from_secs(10)).is_err() {
-                    let res = capture.join().map_err(|_| anyhow!("capture thread panicked"))?;
-                    self.check()?;
-                    return Err(CaptureNotStarted(format!("{:?}", res.err())).into());
-                }
+                let capture = self.start_capture(&opts)?;
                 vc.send("demo_resume");
                 let outcome = capture.join().map_err(|_| anyhow!("capture thread panicked"))?.map_err(stalled_is_frozen)?;
                 vc.send("demo_pause");
@@ -817,7 +835,6 @@ impl Renderer {
             let flight_s = (shot.pop_tick - shot.throw_tick).max(1) as f64 / TICKRATE;
             let seconds = SETTLE_S + shot.lead_s + flight_s + shot.hold_s;
             let video = tmp.join("lineup.mp4");
-            self.unminimize()?;
             let opts = CaptureOptions {
                 window_title: window::TITLE.into(),
                 out: video.display().to_string(),
@@ -828,14 +845,7 @@ impl Renderer {
                 abort: Some(self.abort.clone()),
                 preview: preview_path(),
             };
-            let (tx, rx) = std::sync::mpsc::channel();
-            let o2 = opts.clone();
-            let capture = std::thread::spawn(move || record_window(&o2, Some(tx)));
-            if rx.recv_timeout(Duration::from_secs(10)).is_err() {
-                let res = capture.join().map_err(|_| anyhow!("capture thread panicked"))?;
-                self.check()?;
-                return Err(CaptureNotStarted(format!("{:?}", res.err())).into());
-            }
+            let capture = self.start_capture(&opts)?;
             vc.send("demo_resume");
             let t0 = Instant::now();
             // Windows' timer is coarse (15.6 ms): finer while the camera is driven, so a new

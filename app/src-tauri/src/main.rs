@@ -915,7 +915,16 @@ fn main() {
     tauri::Builder::default()
         // One Veloxify at a time (two would process the same library): opening it again just
         // brings up the running one.
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_main(app)))
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            // `veloxify.exe --stop-filming`: stop filming at the next safe point (settings put back,
+            // CS2 closed), e.g. before swapping in a new build; nothing is shown.
+            if args.iter().any(|a| a == "--stop-filming") {
+                vlog!("asked from outside to stop filming");
+                app.state::<AppState>().abort.store(true, Ordering::SeqCst);
+                return;
+            }
+            show_main(app)
+        }))
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_dialog::init())
         .manage(std::sync::Arc::new(std::sync::Mutex::new(demos::Queue::default())))

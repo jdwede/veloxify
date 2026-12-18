@@ -186,7 +186,7 @@ pub fn auto_items(lib: &std::path::Path) -> Vec<Item> {
                 && now - ts < AUTO_DAYS * 86_400
                 && !lib.join("matches").join(format!("{}.json", m.library_id())).exists()
                 && !files.iter().any(|n| n.starts_with(&format!("{}-", m.match_id)))
-                && tries.get(&m.match_id).is_none_or(|t| t.n < AUTO_TRIES && now - t.last >= AUTO_RETRY_S)
+                && tries.get(&m.match_id).is_none_or(|t| t.why.contains("429") || (t.n < AUTO_TRIES && now - t.last >= AUTO_RETRY_S))
                 && seen.insert(m.match_id.clone())
         })
         .map(|m| Item { match_id: m.match_id.clone(), label: label(Some(&faceit), &m.match_id) })
@@ -386,6 +386,9 @@ fn process(app: AppHandle, run: u64) {
     let (tx, rx) = channel::<Msg>();
     let bridge = app.state::<Arc<Mutex<Bridge>>>().inner().clone();
     bridge.lock().unwrap().tx = Some(tx);
+    // FACEIT's "too many requests" in a row: each waits longer before the same match is tried
+    // again; too many and the run ends (the rest are tried on a later run).
+    let mut rate_limited = 0u32;
     loop {
         if stopped(&app, run) {
             break;
@@ -412,6 +415,11 @@ fn process(app: AppHandle, run: u64) {
             Outcome::Saved(n) => {
                 note_try(&item.match_id, None);
                 NEEDS_LOGIN.store(0, Ordering::SeqCst);
+                rate_limited = 0;
+                // On its own, a pause between matches so FACEIT doesn't say "too many requests".
+                if is_auto(&app) {
+                    pause(&app, run, AUTO_GAP);
+                }
                 update(&app, |q| {
                 q.saved += n;
                 q.pos += 1;
@@ -419,6 +427,19 @@ fn process(app: AppHandle, run: u64) {
                 q.message.clear();
                 q.login = false;
                 })
+            }
+            Outcome::Skip(why) if why.contains("429") => {
+                // FACEIT's rate limit isn't the match's fault: wait, then the same match again.
+                rate_limited += 1;
+                if rate_limited > RATE_LIMIT_WAITS.len() as u32 {
+                    vlog!("demos: FACEIT keeps saying too many requests; the rest later");
+                    control(&app, "cancel");
+                    break;
+                }
+                let wait = RATE_LIMIT_WAITS[rate_limited as usize - 1];
+                vlog!("demo {}: FACEIT says too many requests ({why}); trying it again in {} s", item.match_id, wait.as_secs());
+                update(&app, |q| q.status = "FACEIT asked for a short pause".into());
+                pause(&app, run, wait);
             }
             Outcome::Skip(why) => {
                 vlog!("demo {}: {why}", item.match_id);
@@ -468,6 +489,19 @@ fn process(app: AppHandle, run: u64) {
             .title("Demos downloaded")
             .body(format!("{} demo{} downloaded; Veloxify is analyzing them now.{failed}", q.saved, if q.saved == 1 { "" } else { "s" }))
             .show();
+    }
+}
+
+/// Between two matches of a run on its own (FACEIT limits how often its site may be asked).
+const AUTO_GAP: Duration = Duration::from_secs(12);
+/// Waits after FACEIT says "too many requests", one per time in a row.
+const RATE_LIMIT_WAITS: [Duration; 4] = [Duration::from_secs(60), Duration::from_secs(180), Duration::from_secs(420), Duration::from_secs(900)];
+
+/// Sleeps, waking early when the run is stopped or replaced.
+fn pause(app: &AppHandle, run: u64, d: Duration) {
+    let until = Instant::now() + d;
+    while Instant::now() < until && !stopped(app, run) {
+        std::thread::sleep(Duration::from_millis(500));
     }
 }
 
