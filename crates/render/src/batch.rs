@@ -173,31 +173,68 @@ pub fn plan(lib: &Path, scope: &Scope) -> Result<Vec<(String, String)>> {
             m.highlights.into_iter().filter(|h| h.clip.is_none() && h.render_error.is_none() && curation.auto_render(&h.id)).map(|h| (id.clone(), h)),
         );
     }
-    // A match at a time (one demo load each), the match with the best moment first.
-    let mut groups: BTreeMap<&str, Vec<&HighlightEntry>> = BTreeMap::new();
-    for (mid, h) in &pending {
-        groups.entry(mid.as_str()).or_default().push(h);
+    // A match at a time (one demo load each).
+    let clips = pending.iter().map(|(mid, h)| (mid.clone(), h.id.clone(), h.hand)).collect();
+    Ok(order_clips(clips, potms, recent.then_some(ids.as_slice())))
+}
+
+/// The filming order: a match at a time (one demo load each), each match's clips best first and
+/// its play of the match right after them (the demo is still loaded). With `newest` (match ids,
+/// newest first) matches go newest first, including one with only a play of the match; without
+/// it, the match with the best moment first. `clips` are (match, clip, hand).
+fn order_clips(clips: Vec<(String, String, u32)>, mut potms: Vec<(String, String)>, newest: Option<&[String]>) -> Vec<(String, String)> {
+    let mut groups: BTreeMap<String, Vec<(String, u32)>> = BTreeMap::new();
+    for (mid, id, hand) in clips {
+        groups.entry(mid).or_default().push((id, hand));
+    }
+    if newest.is_some() {
+        for (mid, _) in &potms {
+            groups.entry(mid.clone()).or_default();
+        }
     }
     let mut groups: Vec<_> = groups.into_iter().collect();
-    if recent {
-        // Newest match first.
-        let rank: HashMap<&str, usize> = ids.iter().enumerate().map(|(i, id)| (id.as_str(), i)).collect();
-        groups.sort_by_key(|(mid, _)| rank.get(mid).copied().unwrap_or(usize::MAX));
-        potms.sort_by_key(|(mid, _)| rank.get(mid.as_str()).copied().unwrap_or(usize::MAX));
-    } else {
-        groups.sort_by_key(|(_, hs)| std::cmp::Reverse(hs.iter().map(|h| h.hand).max().unwrap_or(0)));
+    match newest {
+        Some(ids) => {
+            let rank: HashMap<&str, usize> = ids.iter().enumerate().map(|(i, id)| (id.as_str(), i)).collect();
+            groups.sort_by_key(|(mid, _)| rank.get(mid.as_str()).copied().unwrap_or(usize::MAX));
+        }
+        None => groups.sort_by_key(|(_, hs)| std::cmp::Reverse(hs.iter().map(|h| h.1).max().unwrap_or(0))),
     }
     let mut order = vec![];
     for (mid, mut hs) in groups {
-        hs.sort_by_key(|h| std::cmp::Reverse(h.hand));
-        order.extend(hs.into_iter().map(|h| (mid.to_string(), h.id.clone())));
-        // The match's play of the match right after its own highlights (the demo is loaded).
-        if let Some(i) = potms.iter().position(|(m, _)| m == mid) {
+        hs.sort_by_key(|h| std::cmp::Reverse(h.1));
+        order.extend(hs.into_iter().map(|(id, _)| (mid.clone(), id)));
+        if let Some(i) = potms.iter().position(|(m, _)| *m == mid) {
             order.push(potms.remove(i));
         }
     }
     order.extend(potms);
-    Ok(order)
+    order
+}
+
+#[cfg(test)]
+mod order_tests {
+    use super::order_clips;
+
+    fn s(a: &str, b: &str) -> (String, String) {
+        (a.into(), b.into())
+    }
+
+    #[test]
+    fn newest_match_first_with_potm_only_match_in_place() {
+        let clips = vec![("old".into(), "o1".into(), 9), ("new".into(), "n1".into(), 1), ("new".into(), "n2".into(), 5)];
+        let potms = vec![s("mid", "mp"), s("new", "np")];
+        let ids: Vec<String> = ["new", "mid", "old"].iter().map(|x| x.to_string()).collect();
+        let order = order_clips(clips, potms, Some(&ids));
+        assert_eq!(order, vec![s("new", "n2"), s("new", "n1"), s("new", "np"), s("mid", "mp"), s("old", "o1")]);
+    }
+
+    #[test]
+    fn best_moment_first_without_recency() {
+        let clips = vec![("a".into(), "a1".into(), 2), ("b".into(), "b1".into(), 7)];
+        let order = order_clips(clips, vec![s("c", "cp")], None);
+        assert_eq!(order, vec![s("b", "b1"), s("a", "a1"), s("c", "cp")]);
+    }
 }
 
 /// Renders the planned highlights. `limit` caps how many clips this run makes; setting `abort`
