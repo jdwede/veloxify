@@ -147,6 +147,9 @@ pub struct Worker {
 }
 
 /// How long filming waits after CS2 didn't open for it, or crashed.
+/// Filming on its own goes this many clips at a time (newest first), so new demos are fetched and
+/// analyzed in between rather than after a night of older clips.
+const AUTO_FILM_BATCH: usize = 30;
 const NOT_STARTED_WAIT: Duration = Duration::from_secs(30 * 60);
 /// Filming with no progress (no clip started, finished or logged) for this long has hung: it's
 /// stopped, Veloxify's own CS2 is closed if it won't stop, and filming tries again later.
@@ -439,7 +442,7 @@ impl Worker {
             }
             // New FACEIT matches' demos, on their own: newest first, after the wait after you
             // play. They're analyzed as each comes in, and filmed (newest first) after the run.
-            if settings.faceit_enabled && settings.auto_demos && !waiting && Instant::now() >= auto_demos_next && !system::cs2_running() {
+            if settings.faceit_enabled && settings.auto_demos && !waiting && Instant::now() >= auto_demos_next && !crate::demos::rate_limited() && !system::cs2_running() {
                 auto_demos_next = Instant::now() + AUTO_DEMOS_EVERY;
                 let items = crate::demos::auto_items(&settings.library_dir);
                 if !items.is_empty() {
@@ -547,13 +550,19 @@ impl Worker {
             }
             // Each kind films on its own switch (Settings): highlights, then lowlights, then lineups.
             if self.can_film() && ((!held && !waiting) || !pending_render.is_empty()) {
-                if (settings.auto_render && !held && !waiting) || !pending_render.is_empty() {
+                // Unfilmed highlights, from the cache Match history uses (reading every match file
+                // each pass would be slow).
+                let unfilmed = || pending_highlights(&settings.library_dir).0 > 0;
+                if (settings.auto_render && !held && !waiting && unfilmed()) || !pending_render.is_empty() {
                     let scope =
                         if pending_render.is_empty() { Scope::Recent } else { Scope::Matches(std::mem::take(&mut pending_render)) };
                     held |= self.render(&settings, me, scope);
                 }
+                // Highlights first, all of them (newest first, a batch at a time); lowlights and
+                // lineup videos once none are left.
+                let highlights_left = settings.auto_render && unfilmed();
                 // Then the latest session's worst deaths, for the whiff analyzer.
-                if settings.auto_lowlights && settings.lowlights_per_match > 0 && !held && !waiting && self.can_film() && !system::cs2_running() {
+                if settings.auto_lowlights && settings.lowlights_per_match > 0 && !held && !highlights_left && !waiting && self.can_film() && !system::cs2_running() {
                     let items = latest_lowlights(&settings.library_dir, settings.lowlights_per_match);
                     if !items.is_empty() {
                         held |= self.render(&settings, me, Scope::Items(items));
@@ -561,7 +570,7 @@ impl Worker {
                 }
                 // Then grenade lineup videos, the most thrown first, a batch at a time. Anything
                 // asked for meanwhile, and demos being downloaded (new matches), go first.
-                if settings.auto_lineups && !held && !lineups_held && !waiting && self.can_film() && !system::cs2_running() {
+                if settings.auto_lineups && !held && !highlights_left && !lineups_held && !waiting && self.can_film() && !system::cs2_running() {
                     let seen = ASKED.load(Ordering::SeqCst);
                     let mut first = crate::demos::downloading(&self.app);
                     while let Ok(job) = jobs.try_recv() {
@@ -892,6 +901,19 @@ impl Worker {
         self.run_batch(settings, me, Batch::Lineups(ids), None)
     }
 
+    /// After filming on its own: your latest session all filmed (and not said yet) gets a
+    /// notification. Kept across restarts in `session_ready` in the data folder.
+    fn latest_session_ready(&self, lib: &Path) {
+        let Some((key, matches)) = latest_session_ready_key(lib) else { return };
+        let marker = data_dir().join("session_ready");
+        if std::fs::read_to_string(&marker).is_ok_and(|k| k == key) {
+            return;
+        }
+        let _ = std::fs::write(&marker, &key);
+        vlog!("your latest session's highlights are all filmed ({matches} matches)");
+        self.notify("Your highlights are ready", &format!("Every highlight from your latest session ({matches} match{}) is filmed.", if matches == 1 { "" } else { "es" }));
+    }
+
     /// Films one batch; true when it was stopped before the end (Stop rendering, CS2 or a FACEIT
     /// match wanted). With `give_way` (what [`ASKED`] was when it was planned), it stops quietly
     /// between two videos once something's asked for or demos start downloading, and isn't held.
@@ -914,6 +936,7 @@ impl Worker {
             Batch::Clips(_) => "highlights",
         };
         let noun = kind_noun(kind);
+        let auto_batch = matches!(&what, Batch::Clips(Scope::Recent));
         let profile = match Profile::load(&settings.profile) {
             Ok(p) => p,
             Err(e) => {
@@ -1012,8 +1035,9 @@ impl Worker {
                 total = t;
                 self.status.lock().unwrap().more = more;
                 self.set("rendering", format!("Filming {t} {noun}"), 0, t);
-                // Your session's highlights get a heads-up; the rest run quietly or were asked for.
-                if kind == "highlights" {
+                // Your session's highlights get a heads-up; the rest run quietly or were asked for
+                // (filming on its own says when your latest session is ready instead).
+                if kind == "highlights" && !auto_batch {
                     self.notify(
                         "Rendering your highlights",
                         &format!(
@@ -1037,7 +1061,7 @@ impl Worker {
             }
             Event::Done { rendered, minutes } => {
                 vlog!("{noun}: done, {rendered} made in {minutes:.1} min");
-                if rendered > 0 && kind == "highlights" {
+                if rendered > 0 && kind == "highlights" && !auto_batch {
                     self.notify("Your highlights are ready", &format!("{rendered} new highlight{} from your session", if rendered == 1 { "" } else { "s" }));
                 }
             }
@@ -1069,7 +1093,10 @@ impl Worker {
             }
         };
         let result = match what {
-            Batch::Clips(scope) => batch::render(&lib, me, profile, &work, scope, None, abort, &mut on),
+            Batch::Clips(scope) => {
+                let limit = matches!(scope, Scope::Recent).then_some(AUTO_FILM_BATCH);
+                batch::render(&lib, me, profile, &work, scope, limit, abort, &mut on)
+            }
             Batch::Lineups(ids) => {
                 let limit = if ids.is_some() { usize::MAX } else { LINEUPS_PER_RUN };
                 batch::render_lineups(&lib, me, profile, &work, ids, &settings.lineup_plan(), limit, abort, &mut on)
@@ -1093,6 +1120,9 @@ impl Worker {
             Ok(_) => String::new(),
         };
         write_film_health(kind, outcome, made, total, &message);
+        if auto_batch && made > 0 {
+            self.latest_session_ready(&lib);
+        }
         // A hang is stopped and tried again later, like CS2 not opening.
         let result = if hung.load(Ordering::SeqCst) && result.is_ok() { Err(anyhow::anyhow!("filming hung (no progress for {} min)", FILM_STALL.as_secs() / 60)) } else { result };
         match result {
@@ -1129,6 +1159,17 @@ fn write_film_health(kind: &str, outcome: &str, made: usize, planned: usize, mes
 /// What [`write_film_health`] last wrote (null if nothing has been filmed yet).
 pub fn film_health() -> serde_json::Value {
     std::fs::read_to_string(data_dir().join("film_health.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(serde_json::Value::Null)
+}
+
+/// Tells you (once per session) when your latest session's highlights are all filmed.
+fn latest_session_ready_key(lib: &Path) -> Option<(String, usize)> {
+    let index: Index = serde_json::from_str(&std::fs::read_to_string(lib.join("index.json")).ok()?).ok()?;
+    let session = index.days.last()?.sessions.last()?;
+    if !batch::plan(lib, &Scope::LatestSession).ok()?.is_empty() {
+        return None;
+    }
+    let clips = session.match_ids.len();
+    Some((session.match_ids.join(","), clips))
 }
 
 pub fn library_file(lib: &Path, rel: &str) -> Option<PathBuf> {

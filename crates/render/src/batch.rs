@@ -213,10 +213,11 @@ pub fn render(
     on: &mut dyn FnMut(Event),
 ) -> Result<usize> {
     let mut order = plan(lib, &scope)?;
+    let all = order.len();
     if let Some(n) = limit {
         order.truncate(n);
     }
-    on(Event::Plan { total: order.len(), more: 0 });
+    on(Event::Plan { total: order.len(), more: all - order.len() });
     if order.is_empty() {
         return Ok(0);
     }

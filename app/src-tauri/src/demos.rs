@@ -166,6 +166,16 @@ fn note_try(match_id: &str, failed: Option<&str>) {
 /// When FACEIT last wanted you to sign in before an automatic run could fetch demos (Unix
 /// seconds; 0: it doesn't). A demo coming in clears it.
 pub static NEEDS_LOGIN: AtomicI64 = AtomicI64::new(0);
+/// FACEIT limits how many demo links it gives out in a while: after a "too many requests", runs on
+/// their own wait until this (Unix seconds), 1, 2, then 4 hours as it keeps happening.
+static RATE_UNTIL: AtomicI64 = AtomicI64::new(0);
+static RATE_STREAK: AtomicI64 = AtomicI64::new(0);
+
+/// Whether runs on their own are waiting out FACEIT's limit (filming goes on meanwhile).
+pub fn rate_limited() -> bool {
+    chrono::Utc::now().timestamp() < RATE_UNTIL.load(Ordering::SeqCst)
+}
+
 /// When you were last told about it (once in 12 hours at most).
 static LOGIN_TOLD: AtomicI64 = AtomicI64::new(0);
 
@@ -415,6 +425,7 @@ fn process(app: AppHandle, run: u64) {
             Outcome::Saved(n) => {
                 note_try(&item.match_id, None);
                 NEEDS_LOGIN.store(0, Ordering::SeqCst);
+                RATE_STREAK.store(0, Ordering::SeqCst);
                 rate_limited = 0;
                 // On its own, a pause between matches so FACEIT doesn't say "too many requests".
                 if is_auto(&app) {
@@ -427,6 +438,15 @@ fn process(app: AppHandle, run: u64) {
                 q.message.clear();
                 q.login = false;
                 })
+            }
+            Outcome::Skip(why) if why.contains("429") && is_auto(&app) => {
+                // On its own: stop at once and try again in a while (filming goes on meanwhile).
+                let streak = RATE_STREAK.fetch_add(1, Ordering::SeqCst).min(2);
+                let hours = 1i64 << streak;
+                RATE_UNTIL.store(chrono::Utc::now().timestamp() + hours * 3600, Ordering::SeqCst);
+                vlog!("demos on their own: FACEIT says too many requests ({why}); the rest in {hours} h");
+                control(&app, "cancel");
+                break;
             }
             Outcome::Skip(why) if why.contains("429") => {
                 // FACEIT's rate limit isn't the match's fault: wait, then the same match again.
