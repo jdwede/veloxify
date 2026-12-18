@@ -62,6 +62,10 @@ pub struct Settings {
     /// download them in CS2's Watch tab).
     #[serde(default = "d_true")]
     pub premier_auto: bool,
+    /// Download your new FACEIT matches' demos on your own (newest first, through Veloxify's hidden
+    /// FACEIT window), after the wait after you play.
+    #[serde(default = "d_true")]
+    pub auto_demos: bool,
     /// Minutes after CS2 was last open before Veloxify films or checks for Premier matches on its
     /// own (you may only be between games); 0: right away.
     #[serde(default = "d_film_wait")]
@@ -103,6 +107,10 @@ pub struct Settings {
     pub also_clip: Vec<u64>,
     #[serde(default)]
     pub start_with_windows: bool,
+    /// Which one-time switches to working on its own were made (1: start with Windows turned on,
+    /// so demos, stats and highlights are ready without opening the app).
+    #[serde(default)]
+    pub autopilot: u32,
     /// Storage limits in GB (0 = no limit): rendered clips (oldest not in a folder go first) and
     /// demos in Veloxify's own folder.
     #[serde(default)]
@@ -139,6 +147,7 @@ impl Settings {
                     auto_lowlights: true,
                     auto_lineups: true,
                     premier_auto: true,
+                    auto_demos: true,
                     film_wait_min: d_film_wait(),
                     profile: profile.clone(),
                     faceit_enabled: true,
@@ -153,7 +162,8 @@ impl Settings {
                     lineup_kinds: d_lineup_kinds(),
                     lineup_categories: d_lineup_categories(),
                     also_clip: vec![],
-                    start_with_windows: false,
+                    start_with_windows: true,
+                    autopilot: 1,
                     max_clips_gb: 0.0,
                     max_demos_gb: 0.0,
                     practice: vec![],

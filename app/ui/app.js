@@ -339,7 +339,23 @@ function pipelineHtml() {
       : hl ? `${hl} highlight${hl === 1 ? "" : "s"} in ${p.highlight_matches.length} match${p.highlight_matches.length === 1 ? "" : "es"} not filmed yet · uses CS2${analyze.length ? " · best after analyzing" : ""}`
       : "Every highlight is filmed",
     hl && !filming ? `<button class="btn ${analyze.length || recent.length ? "" : "primary"} small" data-film-highlights ${justClicked("film") ? "disabled" : ""}>${justClicked("film") ? "Starting…" : `Record ${hl}`}</button>` : "");
-  return `${s1}<span class="pipe-arrow">›</span>${s2}<span class="pipe-arrow">›</span>${s3}`;
+  // How the latest filming went (worker::film_health), so a night that didn't work says why.
+  const fh = p?.film;
+  const fhWhen = fh ? new Date(fh.at * 1000).toLocaleString([], { weekday: "short", hour: "numeric", minute: "2-digit" }) : "";
+  const fhText = !fh ? "" : {
+    done: `Last recorded ${fhWhen}: ${fh.made} of ${fh.planned} ${fh.kind}.`,
+    gave_way: `Last recorded ${fhWhen}: ${fh.made} ${fh.kind}, then new matches went first.`,
+    stopped: `Filming ${fhWhen} was stopped after ${fh.made} (CS2 was wanted).`,
+    not_drawing: `Filming ${fhWhen}: CS2 stopped drawing (screen asleep?). Tries again within 30 min, turning the screen on.`,
+    hung: `Filming ${fhWhen} hung and was stopped after ${fh.made}. Tries again within 30 min.`,
+    error: `Filming ${fhWhen} stopped: ${esc(fh.message)}. Tries again within 30 min.`,
+  }[fh.outcome] || "";
+  const auto = p?.auto
+    ? `<div class="pipe-auto">${fhText ? `<span class="pipe-fh ${["done", "gave_way"].includes(fh.outcome) ? "" : "pipe-warn"}">${fhText}</span> ` : ""}${p.needs_login
+        ? `<span class="pipe-warn">FACEIT wants you signed in before Veloxify can get your new demos on its own.</span> <button class="btn primary small" data-faceit-sign-in>Sign in to FACEIT</button>`
+        : `Automatic: new demos download, get analyzed and get their highlights recorded on their own, newest session first${p.wait_min ? `, starting ${p.wait_min} min after you last played` : ""}. The buttons do a step now.`}</div>`
+    : "";
+  return `${s1}<span class="pipe-arrow">›</span>${s2}<span class="pipe-arrow">›</span>${s3}${auto}`;
 }
 // Repaints the strip (if the page has one) when the queue, status or demos change.
 function paintPipe() {
@@ -351,6 +367,7 @@ function paintPipe() {
 document.addEventListener("click", (e) => {
   if (e.target.closest("[data-analyze]")) { e.stopPropagation(); analyzeDemos(toAnalyze(state.all)); }
   if (e.target.closest("[data-film-highlights]")) { e.stopPropagation(); filmHighlights(); }
+  if (e.target.closest("[data-faceit-sign-in]")) { e.stopPropagation(); tauri?.core.invoke("faceit_sign_in"); }
   const fm = e.target.closest("[data-film-match]");
   if (fm) { e.stopPropagation(); filmMatch(fm.dataset.filmMatch, fm); fm.innerHTML = `${ICONS.record} Asked: films next`; }
 });
@@ -9233,6 +9250,7 @@ async function renderSettings(view) {
         <div id="faceit-account">${faceitAccountRow()}</div>
         ${row("Use FACEIT data", "Level, ELO and your full FACEIT match list, found from your Steam account. No login or API key.", sw("faceit_enabled", s.faceit_enabled))}
         ${row("FACEIT demos", "Get demos downloads every missing demo in one click through Veloxify's own FACEIT window. Sign in to FACEIT there once (this also tells Veloxify which FACEIT account is yours): it's a separate browser profile, so your Chrome and FACEIT client stay signed in, and Veloxify never sees your password. FACEIT's human check runs normally; once in a while it may ask you to tick a box.", tauri ? `<button class="btn" id="faceit-sign-in">Sign in to FACEIT</button>` : "")}
+        ${row("Get FACEIT demos automatically", "Veloxify gets your new FACEIT matches' demos on its own (newest first, through its hidden FACEIT window), analyzes each as it comes in and then films the highlights, newest session first. It starts once CS2 has been closed for the wait set under Filming, so nothing runs while you play. If FACEIT ever wants you to sign in or tick a box, you get a notification.", sw("auto_demos", s.auto_demos ?? true))}
         ${row("Premier matches", "After you close CS2, Veloxify asks Valve for your recent matches through your Steam and downloads the new Premier and Competitive demos, so you don't have to download them in CS2's Watch tab. While it asks (a few seconds), Steam shows you in CS2.", sw("premier_auto", s.premier_auto ?? true))}
         ${row("FACEIT nickname", "Only needed if your account isn't found automatically.", `<input type="text" data-key="faceit_nickname" value="${esc(s.faceit_nickname)}" placeholder="Found automatically" ${tauri ? "" : "disabled"}>`)}
       </section>
@@ -9498,7 +9516,7 @@ function hlPreset(kinds) {
 async function saveSettings() {
   const s = settingsData.settings;
   const update = {
-    watch_dirs: s.watch_dirs, auto_render: s.auto_render, auto_lowlights: s.auto_lowlights ?? true, auto_lineups: s.auto_lineups ?? true, premier_auto: s.premier_auto ?? true, film_wait_min: Number(s.film_wait_min ?? 60), faceit_enabled: s.faceit_enabled, faceit_nickname: s.faceit_nickname,
+    watch_dirs: s.watch_dirs, auto_render: s.auto_render, auto_lowlights: s.auto_lowlights ?? true, auto_lineups: s.auto_lineups ?? true, premier_auto: s.premier_auto ?? true, auto_demos: s.auto_demos ?? true, film_wait_min: Number(s.film_wait_min ?? 60), faceit_enabled: s.faceit_enabled, faceit_nickname: s.faceit_nickname,
     selectivity: s.selectivity, max_per_match: Number(s.max_per_match) || 6, start_with_windows: s.start_with_windows,
     highlight_kinds: hlKinds(s), clutch_min: Number(s.clutch_min ?? 1), skip_eco: !!s.skip_eco, lowlights_per_match: Number(s.lowlights_per_match ?? 3),
     lineups_per_map: Number(s.lineups_per_map ?? 30), lineup_kinds: s.lineup_kinds || ["smoke", "molotov", "flash", "he"], lineup_categories: s.lineup_categories || ["instant", "set"],

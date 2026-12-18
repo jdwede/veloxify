@@ -9,7 +9,11 @@
 //! wants a box ticked). Nothing about the check is faked or solved: if Cloudflare says no, there's
 //! no demo.
 //!
-//! Downloads come first; the worker analyzes them and captures clips once the whole run is done.
+//! Downloads come first; the worker analyzes each as it arrives and films once the run is done.
+//!
+//! The worker also starts runs on its own (`start_auto`): your FACEIT matches still without a
+//! demo, newest first, after the wait after you play. Those never take the focus: when FACEIT
+//! needs you (sign in, a box to tick) you get a notification, and the run stops until later.
 
 use crate::settings::data_dir;
 use crate::worker::Job;
@@ -18,6 +22,8 @@ use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::webview::{NewWindowResponse, PageLoadEvent};
@@ -61,6 +67,8 @@ pub struct Queue {
     pub login: bool,
     pub cancelled: bool,
     pub finished: bool,
+    /// Started by Veloxify on its own (not Get demos): never takes the focus.
+    pub auto: bool,
     /// What's happening, for the log.
     #[serde(skip)]
     pub status: String,
@@ -92,6 +100,97 @@ pub struct Msg {
 /// Veloxify's own demo folder (watched for new demos).
 pub fn demos_dir() -> PathBuf {
     data_dir().join("demos")
+}
+
+/// "Mirage 13-10 · Sun 4 Oct 23:00" for a FACEIT match (its id when it isn't in the match list).
+pub fn label(faceit: Option<&cs2hl_core::faceit::Faceit>, id: &str) -> String {
+    faceit
+        .and_then(|f| f.matches.iter().find(|m| m.match_id == id))
+        .map(|m| {
+            let when = chrono::DateTime::from_timestamp(if m.started_ts > 0 { m.started_ts } else { m.finished_ts }, 0)
+                .map(|d| d.with_timezone(&chrono::Local).format("%a %-d %b %H:%M").to_string())
+                .unwrap_or_default();
+            format!("{} {}-{} · {when}", m.map.trim_start_matches("de_"), m.score_mine, m.score_theirs)
+        })
+        .unwrap_or_else(|| id.to_string())
+}
+
+/// Demo files in Veloxify's demos folder (finished downloads only).
+pub fn demo_files() -> Vec<String> {
+    std::fs::read_dir(demos_dir())
+        .map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| !n.ends_with(".part")).collect())
+        .unwrap_or_default()
+}
+
+/// FACEIT keeps demos for about a month: older matches aren't tried on their own.
+const AUTO_DAYS: i64 = 28;
+/// A match whose demo couldn't be fetched on its own is tried this many times, this far apart.
+const AUTO_TRIES: u32 = 3;
+const AUTO_RETRY_S: i64 = 6 * 3600;
+
+/// Automatic tries per FACEIT match whose demo didn't come (auto_demos.json in the data folder).
+#[derive(Default, Serialize, Deserialize)]
+struct Tries {
+    n: u32,
+    last: i64,
+    why: String,
+}
+
+fn tries_path() -> PathBuf {
+    data_dir().join("auto_demos.json")
+}
+
+fn load_tries() -> HashMap<String, Tries> {
+    std::fs::read_to_string(tries_path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+}
+
+/// Remembers how fetching a match's demo went: a demo clears it, a failure counts a try.
+fn note_try(match_id: &str, failed: Option<&str>) {
+    let mut t = load_tries();
+    match failed {
+        None => {
+            if t.remove(match_id).is_none() {
+                return;
+            }
+        }
+        Some(why) => {
+            let e = t.entry(match_id.to_string()).or_default();
+            e.n += 1;
+            e.last = chrono::Utc::now().timestamp();
+            e.why = why.to_string();
+        }
+    }
+    let _ = std::fs::write(tries_path(), serde_json::to_string(&t).unwrap_or_default());
+}
+
+/// When FACEIT last wanted you to sign in before an automatic run could fetch demos (Unix
+/// seconds; 0: it doesn't). A demo coming in clears it.
+pub static NEEDS_LOGIN: AtomicI64 = AtomicI64::new(0);
+/// When you were last told about it (once in 12 hours at most).
+static LOGIN_TOLD: AtomicI64 = AtomicI64::new(0);
+
+/// Your FACEIT matches whose demo should be fetched on its own: no analyzed match and no demo
+/// file yet, played in the last four weeks, not given up on; newest first.
+pub fn auto_items(lib: &std::path::Path) -> Vec<Item> {
+    let Some(faceit) = cs2hl_core::faceit::Faceit::load(lib) else { return vec![] };
+    let files = demo_files();
+    let tries = load_tries();
+    let now = chrono::Utc::now().timestamp();
+    let mut seen = std::collections::HashSet::new();
+    let mut ms: Vec<&cs2hl_core::faceit::FaceitMatch> = faceit.matches.iter().collect();
+    ms.sort_by_key(|m| std::cmp::Reverse(m.finished_ts.max(m.started_ts)));
+    ms.into_iter()
+        .filter(|m| {
+            let ts = m.finished_ts.max(m.started_ts);
+            ts > 0
+                && now - ts < AUTO_DAYS * 86_400
+                && !lib.join("matches").join(format!("{}.json", m.library_id())).exists()
+                && !files.iter().any(|n| n.starts_with(&format!("{}-", m.match_id)))
+                && tries.get(&m.match_id).is_none_or(|t| t.n < AUTO_TRIES && now - t.last >= AUTO_RETRY_S)
+                && seen.insert(m.match_id.clone())
+        })
+        .map(|m| Item { match_id: m.match_id.clone(), label: label(Some(&faceit), &m.match_id) })
+        .collect()
 }
 
 /// Whether Get demos is still downloading (the worker holds off analyzing until it's done).
@@ -220,6 +319,28 @@ pub fn sign_in(app: &AppHandle) -> tauri::Result<()> {
 
 /// Starts fetching these matches' demos (replacing any run in progress).
 pub fn start(app: &AppHandle, items: Vec<Item>) {
+    begin(app, items, false);
+}
+
+/// Veloxify's own run (see the module notes): only when no run is going.
+pub fn start_auto(app: &AppHandle, items: Vec<Item>) -> bool {
+    if items.is_empty() || downloading(app) {
+        return false;
+    }
+    begin(app, items, true);
+    true
+}
+
+fn is_auto(app: &AppHandle) -> bool {
+    app.state::<Arc<Mutex<Queue>>>().lock().unwrap().auto
+}
+
+/// A notification from an automatic run (they never show the FACEIT window with the focus).
+fn tell(app: &AppHandle, title: &str, body: &str) {
+    let _ = app.notification().builder().title(title).body(body).show();
+}
+
+fn begin(app: &AppHandle, items: Vec<Item>, auto: bool) {
     if items.is_empty() {
         return;
     }
@@ -227,7 +348,7 @@ pub fn start(app: &AppHandle, items: Vec<Item>) {
     let run = {
         let mut q = state.lock().unwrap();
         let run = q.run + 1;
-        *q = Queue { items, run, status: "Starting".into(), ..Default::default() };
+        *q = Queue { items, run, auto, status: "Starting".into(), ..Default::default() };
         run
     };
     update(app, |_| {});
@@ -288,15 +409,25 @@ fn process(app: AppHandle, run: u64) {
             q.items[q.pos].clone()
         };
         match fetch_one(&app, &rx, &item, run) {
-            Outcome::Saved(n) => update(&app, |q| {
+            Outcome::Saved(n) => {
+                note_try(&item.match_id, None);
+                NEEDS_LOGIN.store(0, Ordering::SeqCst);
+                update(&app, |q| {
                 q.saved += n;
                 q.pos += 1;
                 q.progress = 0.0;
                 q.message.clear();
                 q.login = false;
-            }),
+                })
+            }
             Outcome::Skip(why) => {
                 vlog!("demo {}: {why}", item.match_id);
+                note_try(&item.match_id, Some(&why));
+                // On its own, a match FACEIT kept waiting on (a box to tick nobody ticked) ends the
+                // run: the rest are tried later instead of each waiting minutes.
+                if why == "timed out" && is_auto(&app) {
+                    control(&app, "cancel");
+                }
                 update(&app, |q| {
                     q.failed += 1;
                     q.skipped.push(item.match_id.clone());
@@ -326,7 +457,10 @@ fn process(app: AppHandle, run: u64) {
     // Now analyze everything that came in, then capture clips.
     let _ = app.state::<AppState>().jobs.lock().unwrap().send(Job::Now);
     let q = app.state::<Arc<Mutex<Queue>>>().lock().unwrap().clone();
-    if q.saved > 0 {
+    if q.auto {
+        vlog!("demos on their own: {} downloaded, {} not", q.saved, q.failed);
+    }
+    if q.saved > 0 && !q.auto {
         let failed = if q.failed > 0 { format!(" {} weren't available on FACEIT.", q.failed) } else { String::new() };
         let _ = app
             .notification()
@@ -373,6 +507,9 @@ fn fetch_one(app: &AppHandle, rx: &Receiver<Msg>, item: &Item, run: u64) -> Outc
                 }
                 if heard.elapsed() > STALL && !w.is_visible().unwrap_or(true) {
                     show_window(app, false);
+                    if is_auto(app) {
+                        tell(app, "FACEIT is waiting on you", "Veloxify is getting your new demos. If the FACEIT window shows a box to tick, tick it.");
+                    }
                     update(app, |q| q.message = "FACEIT is taking a while. If the FACEIT window shows a box to tick, tick it.".into());
                 }
                 continue;
@@ -397,7 +534,11 @@ fn fetch_one(app: &AppHandle, rx: &Receiver<Msg>, item: &Item, run: u64) -> Outc
                 continue;
             }
             (_, Some("challenge")) => {
-                show_window(app, true);
+                let auto = is_auto(app);
+                show_window(app, !auto);
+                if auto {
+                    tell(app, "FACEIT wants a quick check", "Veloxify is getting your new demos: tick the box in the FACEIT window.");
+                }
                 update(app, |q| q.message = "FACEIT wants a quick check: tick the box in the FACEIT window.".into());
                 continue;
             }
@@ -407,6 +548,18 @@ fn fetch_one(app: &AppHandle, rx: &Receiver<Msg>, item: &Item, run: u64) -> Outc
                     q.status = step.trim_start_matches("step:").to_string();
                 });
                 continue;
+            }
+            (Some("login"), _) if is_auto(app) => {
+                // On its own: no window; you're told (twice a day at most) and the run stops.
+                let now = chrono::Utc::now().timestamp();
+                NEEDS_LOGIN.store(now, Ordering::SeqCst);
+                if now - LOGIN_TOLD.load(Ordering::SeqCst) > 12 * 3600 {
+                    LOGIN_TOLD.store(now, Ordering::SeqCst);
+                    tell(app, "Sign in to FACEIT", "Veloxify needs you signed in to FACEIT (once) to get your new demos: open Veloxify, Match history, Sign in to FACEIT.");
+                }
+                vlog!("demos on their own: FACEIT wants a sign-in");
+                control(app, "cancel");
+                return Outcome::Stop;
             }
             (Some("login"), _) => {
                 show_window(app, true);

@@ -49,6 +49,9 @@ fn trim_to_life(segments: &[(i32, i32)], me: &HashMap<i32, (f64, f64, f64)>) -> 
 
 pub enum Scope {
     LatestSession,
+    /// Every match whose demo is still on disk, newest first (a match at a time): what filming on
+    /// its own does, so the latest sessions are ready first and older ones follow.
+    Recent,
     All,
     Matches(Vec<String>),
     /// Exactly these clips (match id, highlight or lowlight id), in this order: on-demand renders
@@ -140,13 +143,27 @@ pub fn plan(lib: &Path, scope: &Scope) -> Result<Vec<(String, String)>> {
         Scope::Matches(ids) => ids.clone(),
         Scope::All => index.matches.iter().map(|m| m.id.clone()).collect(),
         Scope::LatestSession => index.days.last().and_then(|d| d.sessions.last()).map(|s| s.match_ids.clone()).unwrap_or_default(),
+        Scope::Recent => {
+            let mut ms: Vec<(i64, String)> = index.matches.iter().map(|m| (m.played_ts, m.id.clone())).collect();
+            ms.sort_by_key(|(ts, _)| std::cmp::Reverse(*ts));
+            ms.into_iter().map(|(_, id)| id).collect()
+        }
         Scope::Items(_) => unreachable!(),
     };
     let mut pending: Vec<(String, HighlightEntry)> = vec![];
     // Each match's play of the match (when it isn't one of yours), after all your highlights.
     let mut potms: Vec<(String, String)> = vec![];
+    let recent = matches!(scope, Scope::Recent);
     for id in &ids {
-        let m = load(&lib.join("matches").join(format!("{id}.json")))?;
+        let m = match load(&lib.join("matches").join(format!("{id}.json"))) {
+            Ok(m) => m,
+            Err(_) if recent => continue,
+            Err(e) => return Err(e),
+        };
+        // On its own, only matches whose demo is still there (older ones' may be cleaned up).
+        if recent && !Path::new(&m.demo_path).exists() {
+            continue;
+        }
         if let Some(p) = &m.potm {
             if p.clip.is_none() && p.render_error.is_none() && !m.highlights.iter().any(|h| h.id == p.id) {
                 potms.push((id.clone(), p.id.clone()));
@@ -162,7 +179,14 @@ pub fn plan(lib: &Path, scope: &Scope) -> Result<Vec<(String, String)>> {
         groups.entry(mid.as_str()).or_default().push(h);
     }
     let mut groups: Vec<_> = groups.into_iter().collect();
-    groups.sort_by_key(|(_, hs)| std::cmp::Reverse(hs.iter().map(|h| h.hand).max().unwrap_or(0)));
+    if recent {
+        // Newest match first.
+        let rank: HashMap<&str, usize> = ids.iter().enumerate().map(|(i, id)| (id.as_str(), i)).collect();
+        groups.sort_by_key(|(mid, _)| rank.get(mid).copied().unwrap_or(usize::MAX));
+        potms.sort_by_key(|(mid, _)| rank.get(mid.as_str()).copied().unwrap_or(usize::MAX));
+    } else {
+        groups.sort_by_key(|(_, hs)| std::cmp::Reverse(hs.iter().map(|h| h.hand).max().unwrap_or(0)));
+    }
     let mut order = vec![];
     for (mid, mut hs) in groups {
         hs.sort_by_key(|h| std::cmp::Reverse(h.hand));

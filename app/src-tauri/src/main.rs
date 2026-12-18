@@ -174,6 +174,8 @@ struct SettingsUpdate {
     auto_lineups: bool,
     #[serde(default = "yes")]
     premier_auto: bool,
+    #[serde(default)]
+    auto_demos: Option<bool>,
     #[serde(default = "sixty")]
     film_wait_min: u32,
     faceit_enabled: bool,
@@ -216,6 +218,9 @@ fn save_settings(app: tauri::AppHandle, state: State<AppState>, update: Settings
     s.auto_lineups = update.auto_lineups;
     let premier_on = !s.premier_auto && update.premier_auto;
     s.premier_auto = update.premier_auto;
+    if let Some(on) = update.auto_demos {
+        s.auto_demos = on;
+    }
     s.film_wait_min = update.film_wait_min.min(24 * 60);
     s.faceit_enabled = update.faceit_enabled;
     s.faceit_nickname = update.faceit_nickname.trim().to_string();
@@ -456,25 +461,14 @@ fn get_demos(app: tauri::AppHandle, state: State<AppState>, match_ids: Vec<Strin
         .into_iter()
         .filter(|id| id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') && seen.insert(id.clone()))
         .map(|id| {
-            let label = faceit
-                .as_ref()
-                .and_then(|f| f.matches.iter().find(|m| m.match_id == id))
-                .map(|m| {
-                    let when = chrono::DateTime::from_timestamp(if m.started_ts > 0 { m.started_ts } else { m.finished_ts }, 0)
-                        .map(|d| d.with_timezone(&chrono::Local).format("%a %-d %b %H:%M").to_string())
-                        .unwrap_or_default();
-                    format!("{} {}-{} · {when}", m.map.trim_start_matches("de_"), m.score_mine, m.score_theirs)
-                })
-                .unwrap_or_else(|| id.clone());
+            let label = demos::label(faceit.as_ref(), &id);
             demos::Item { match_id: id, label }
         })
         .collect();
     let _ = settings;
     // Demos already downloaded (by a run that was cut short, or whose import failed) only need
     // importing: again, even if the importer looked at them before.
-    let have: Vec<String> = std::fs::read_dir(demos::demos_dir())
-        .map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| !n.ends_with(".part")).collect())
-        .unwrap_or_default();
+    let have = demos::demo_files();
     let (had, items): (Vec<demos::Item>, Vec<demos::Item>) =
         items.into_iter().partition(|i: &demos::Item| have.iter().any(|n| n.starts_with(&format!("{}-", i.match_id))));
     if !had.is_empty() {
@@ -489,8 +483,15 @@ fn get_demos(app: tauri::AppHandle, state: State<AppState>, match_ids: Vec<Strin
 /// highlights still to film): see `worker::pipeline_info`.
 #[tauri::command]
 async fn pipeline_info(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
-    let lib = state.settings.lock().unwrap().library_dir.clone();
-    tauri::async_runtime::spawn_blocking(move || worker::pipeline_info(&lib)).await.map_err(|e| e.to_string())
+    let s = state.settings.lock().unwrap().clone();
+    let lib = s.library_dir.clone();
+    let mut v = tauri::async_runtime::spawn_blocking(move || worker::pipeline_info(&lib)).await.map_err(|e| e.to_string())?;
+    // Whether the three steps run on their own, and what's in the way.
+    v["auto"] = (s.faceit_enabled && s.auto_demos && s.auto_render).into();
+    v["wait_min"] = s.film_wait_min.into();
+    v["needs_login"] = (demos::NEEDS_LOGIN.load(std::sync::atomic::Ordering::SeqCst) > 0).into();
+    v["film"] = worker::film_health();
+    Ok(v)
 }
 
 /// Analyze matches: these FACEIT matches' downloaded demos are analyzed now (again, even if an
@@ -986,6 +987,17 @@ fn main() {
                 let ff = dir.join("ffmpeg").join("ffmpeg.exe");
                 if ff.exists() {
                     cs2hl_render::assemble::use_ffmpeg(ff);
+                }
+            }
+            // Working on its own: Veloxify runs in the tray from Windows' start, so new demos, stats
+            // and highlights are ready when you open it (once; it can be turned off in Settings).
+            {
+                let mut s = settings.lock().unwrap();
+                if s.autopilot < 1 {
+                    s.autopilot = 1;
+                    s.start_with_windows = true;
+                    s.save();
+                    vlog!("autopilot: Veloxify now starts with Windows (in the tray)");
                 }
             }
             // "Start with Windows" points at this copy (e.g. after installing over a dev build).

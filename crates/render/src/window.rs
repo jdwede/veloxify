@@ -88,6 +88,20 @@ pub fn set_foreground(h: HWND) {
     }
 }
 
+/// Turns a sleeping screen back on: a 1-pixel mouse nudge, moved straight back (Windows doesn't
+/// turn the screen on for "keep the display on" alone, and with it asleep CS2 stops drawing, so
+/// filming crawls or stalls). Only when nobody has used the PC for a minute, so it never moves the
+/// mouse under someone. Whether it nudged.
+pub fn wake_display() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_MOVE, MOUSEINPUT};
+    if idle_ms() < 60_000 {
+        return false;
+    }
+    let nudge = |dx: i32| INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi: MOUSEINPUT { dx, dy: 0, mouseData: 0, dwFlags: MOUSEEVENTF_MOVE, time: 0, dwExtraInfo: 0 } } };
+    let inputs = [nudge(1), nudge(-1)];
+    unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) == 2 }
+}
+
 /// Puts CS2's window back if it was minimized (Show desktop, Win+M...): minimized, Windows hands
 /// the capture a 160x28 window and nothing can be recorded. Parked off-screen again, unactivated.
 /// Whether it was minimized.

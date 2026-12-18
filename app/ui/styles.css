@@ -2282,3 +2282,7 @@ ul.ins-list { list-style: none; padding-left: 0; }
 /* A match's Highlights page: what's not filmed yet, and its Record button. */
 .hl-film { display: flex; align-items: center; gap: 12px; margin: 0 0 12px; color: var(--muted); font-size: 13px; }
 .hl-film .btn svg { width: 14px; height: 14px; vertical-align: -2px; margin-right: 4px; }
+
+/* Match history's strip: the line saying the three steps run on their own. */
+.pipe-auto { flex-basis: 100%; color: var(--muted); font-size: 12.5px; margin-top: 6px; }
+.pipe-auto .btn { margin-left: 8px; }

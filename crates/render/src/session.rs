@@ -139,6 +139,16 @@ impl std::error::Error for DemoIncompatible {}
 #[derive(Debug)]
 pub struct NotDrawing;
 
+/// A recording that stopped getting pictures counts as frozen: not the clip's fault (it's filmed
+/// again), and twice in a row means CS2 isn't drawing.
+fn stalled_is_frozen(e: anyhow::Error) -> anyhow::Error {
+    if e.downcast_ref::<cs2hl_capture::Stalled>().is_some() {
+        crate::assemble::Frozen(1.0).into()
+    } else {
+        e
+    }
+}
+
 /// Recording CS2's window didn't start (CS2 minimized, the video encoder refusing...). Not the
 /// clip's fault: it isn't marked as failed, and the batch stops if it happens again.
 #[derive(Debug)]
@@ -356,7 +366,11 @@ impl Renderer {
             foreign: false,
             log,
         };
-        // The screen asleep stops CS2 drawing (the recording freezes): keep it on while filming.
+        // The screen asleep stops CS2 drawing (the recording freezes or crawls): turn it on if it's
+        // asleep, and keep it on while filming.
+        if window::wake_display() {
+            (r.log)("turned the screen on for filming");
+        }
         keep_display_on(true);
         if let Err(e) = r.launch() {
             r.close_inner();
@@ -390,6 +404,11 @@ impl Renderer {
     /// Restores CS2's window before recording if something minimized it, and gives it a moment
     /// to draw at full size again.
     fn unminimize(&self) -> Result<()> {
+        // The screen may have gone to sleep anyway (keeping it on isn't always obeyed).
+        if window::wake_display() {
+            (self.log)("turned the screen on again");
+            self.pause(Duration::from_millis(1500))?;
+        }
         if window::unminimize() {
             (self.log)("CS2's window was minimized: restored it");
             self.pause(Duration::from_millis(800))?;
@@ -725,7 +744,7 @@ impl Renderer {
                     return Err(CaptureNotStarted(format!("{:?}", res.err())).into());
                 }
                 vc.send("demo_resume");
-                let outcome = capture.join().map_err(|_| anyhow!("capture thread panicked"))??;
+                let outcome = capture.join().map_err(|_| anyhow!("capture thread panicked"))?.map_err(stalled_is_frozen)?;
                 vc.send("demo_pause");
                 self.check()?;
                 if outcome.aborted {
@@ -860,7 +879,7 @@ impl Renderer {
                 }
                 std::thread::sleep(Duration::from_millis(3));
             }
-            let outcome = capture.join().map_err(|_| anyhow!("capture thread panicked"))??;
+            let outcome = capture.join().map_err(|_| anyhow!("capture thread panicked"))?.map_err(stalled_is_frozen)?;
             vc.send("demo_pause");
             self.check()?;
             if outcome.aborted {

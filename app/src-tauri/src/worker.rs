@@ -26,6 +26,8 @@ const DEMO_EXTS: &[&str] = &[".dem", ".dem.gz", ".dem.zst", ".dem.bz2"];
 const POLL: Duration = Duration::from_secs(30);
 /// How often to refresh FACEIT level, ELO and matches while idle (also right after CS2 closes).
 const FACEIT_EVERY: Duration = Duration::from_secs(15 * 60);
+/// How often to look again for FACEIT demos to get on their own (and after each such run).
+const AUTO_DEMOS_EVERY: Duration = Duration::from_secs(20 * 60);
 /// While CS2 is open: a light refresh (newest matches only) so a session's finished matches show
 /// up between games.
 const FACEIT_WHILE_PLAYING: Duration = Duration::from_secs(2 * 60);
@@ -146,6 +148,12 @@ pub struct Worker {
 
 /// How long filming waits after CS2 didn't open for it, or crashed.
 const NOT_STARTED_WAIT: Duration = Duration::from_secs(30 * 60);
+/// Filming with no progress (no clip started, finished or logged) for this long has hung: it's
+/// stopped, Veloxify's own CS2 is closed if it won't stop, and filming tries again later.
+const FILM_STALL: Duration = Duration::from_secs(10 * 60);
+/// CS2 stopped drawing (the screen asleep...): filming tries again after this long, even with
+/// nobody at the PC (the screen is turned on first).
+const NOT_DRAWING_RETRY: Duration = Duration::from_secs(30 * 60);
 
 /// The tray icon tells at a glance what CS2 is up to: green = CS2 closed (Veloxify is free to
 /// work), red = Veloxify has CS2 open, clipping, plain = you're playing (Veloxify waits).
@@ -231,6 +239,9 @@ impl Worker {
         let mut pending_clips: Vec<(String, String)> = vec![];
         let mut pending_lineups: Vec<String> = vec![];
         let mut last_faceit: Option<Instant> = None;
+        // When to next look for FACEIT matches whose demo to get on its own (sooner after the
+        // FACEIT match list changes).
+        let mut auto_demos_next = Instant::now();
         let mut icons_checked = false;
         let mut was_playing = false;
         // FACEIT data the index hasn't caught up with (changed while CS2 was open). Starts true so
@@ -422,8 +433,21 @@ impl Worker {
                     let _ = ingest::rebuild_index(&settings.library_dir, me);
                     self.library_changed();
                     faceit_dirty = false;
+                    auto_demos_next = Instant::now();
                 }
                 last_faceit = Some(Instant::now());
+            }
+            // New FACEIT matches' demos, on their own: newest first, after the wait after you
+            // play. They're analyzed as each comes in, and filmed (newest first) after the run.
+            if settings.faceit_enabled && settings.auto_demos && !waiting && Instant::now() >= auto_demos_next && !system::cs2_running() {
+                auto_demos_next = Instant::now() + AUTO_DEMOS_EVERY;
+                let items = crate::demos::auto_items(&settings.library_dir);
+                if !items.is_empty() {
+                    vlog!("demos on their own: {} FACEIT match{} to get, newest first", items.len(), if items.len() == 1 { "" } else { "es" });
+                    if crate::demos::start_auto(&self.app, items) {
+                        continue;
+                    }
+                }
             }
             // What they played with (CS2 has just written its settings): once at start, then each
             // time they close CS2 after playing.
@@ -443,10 +467,11 @@ impl Worker {
             }
             was_playing = false;
             // CS2 stopped drawing last time (monitor off...): film again once someone's at the PC
-            // (keyboard or mouse input since then, or something asked for).
+            // (keyboard or mouse input since then), something's asked for, or half an hour later
+            // (filming turns the screen on first), so it doesn't wait all night.
             if let Some(since) = self.not_drawing.get() {
                 let asked = !pending_clips.is_empty() || !pending_lineups.is_empty() || !pending_render.is_empty();
-                if asked || (cs2hl_render::window::idle_ms() as u128) < since.elapsed().as_millis() {
+                if asked || (cs2hl_render::window::idle_ms() as u128) < since.elapsed().as_millis() || since.elapsed() >= NOT_DRAWING_RETRY {
                     self.not_drawing.set(None);
                 }
             }
@@ -524,7 +549,7 @@ impl Worker {
             if self.can_film() && ((!held && !waiting) || !pending_render.is_empty()) {
                 if (settings.auto_render && !held && !waiting) || !pending_render.is_empty() {
                     let scope =
-                        if pending_render.is_empty() { Scope::LatestSession } else { Scope::Matches(std::mem::take(&mut pending_render)) };
+                        if pending_render.is_empty() { Scope::Recent } else { Scope::Matches(std::mem::take(&mut pending_render)) };
                     held |= self.render(&settings, me, scope);
                 }
                 // Then the latest session's worst deaths, for the whiff analyzer.
@@ -934,8 +959,45 @@ impl Worker {
                 }
             });
         }
+        // The watchdog: no progress for FILM_STALL stops the batch (and closes Veloxify's own CS2
+        // if it won't stop), so a hung recording can't hold filming up for days.
+        let progress = Arc::new(Mutex::new(Instant::now()));
+        let hung = Arc::new(AtomicBool::new(false));
+        {
+            let (rendering, progress, hung, abort) = (rendering.clone(), progress.clone(), hung.clone(), self.abort.clone());
+            std::thread::spawn(move || {
+                while rendering.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_secs(5));
+                    if progress.lock().unwrap().elapsed() < FILM_STALL || hung.load(Ordering::SeqCst) {
+                        continue;
+                    }
+                    vlog!("filming: no progress for {} min; stopping it", FILM_STALL.as_secs() / 60);
+                    hung.store(true, Ordering::SeqCst);
+                    abort.store(true, Ordering::SeqCst);
+                    // Stuck somewhere that doesn't look at Stop: close the hidden CS2 it waits on.
+                    let until = Instant::now() + Duration::from_secs(90);
+                    while rendering.load(Ordering::SeqCst) && Instant::now() < until {
+                        std::thread::sleep(Duration::from_secs(1));
+                    }
+                    if rendering.load(Ordering::SeqCst) {
+                        if let Some(pid) = cs2hl_render::session::cs2_pid() {
+                            vlog!("filming: still stuck; closing Veloxify's CS2");
+                            let mut c = std::process::Command::new("taskkill");
+                            c.args(["/F", "/PID", &pid.to_string()]);
+                            #[cfg(windows)]
+                            {
+                                use std::os::windows::process::CommandExt;
+                                c.creation_flags(0x0800_0000);
+                            }
+                            let _ = c.output();
+                        }
+                    }
+                }
+            });
+        }
         let mut total = 0;
         let mut done = 0;
+        let mut made = 0;
         let mut stopped = false;
         let abort = self.abort.clone();
         {
@@ -943,7 +1005,9 @@ impl Worker {
             s.kind = kind.into();
             s.more = 0;
         }
-        let mut on = |e: Event| match e {
+        let mut on = |e: Event| {
+            *progress.lock().unwrap() = Instant::now();
+            match e {
             Event::Plan { total: t, more } => {
                 total = t;
                 self.status.lock().unwrap().more = more;
@@ -962,6 +1026,7 @@ impl Worker {
             Event::Filming { title } => self.set("rendering", format!("Filming {title}"), done, total),
             Event::Rendered { title, .. } => {
                 done += 1;
+                made += 1;
                 self.set("rendering", format!("Rendered {title}"), done, total);
                 self.library_changed();
             }
@@ -977,6 +1042,10 @@ impl Worker {
                 }
             }
             Event::Stopped { rendered, wants_cs2 } => {
+                if hung.load(Ordering::SeqCst) {
+                    vlog!("{noun}: {rendered} made, then stopped: it hung");
+                    return;
+                }
                 if gave_way.load(Ordering::SeqCst) {
                     vlog!("{noun}: {rendered} made, then made way for what's wanted first (new matches, clips)");
                     return;
@@ -997,6 +1066,7 @@ impl Worker {
                 );
             }
             Event::Log(s) => vlog!("  {s}"),
+            }
         };
         let result = match what {
             Batch::Clips(scope) => batch::render(&lib, me, profile, &work, scope, None, abort, &mut on),
@@ -1006,9 +1076,25 @@ impl Worker {
             }
         };
         rendering.store(false, Ordering::SeqCst);
-        if gave_way.load(Ordering::SeqCst) {
+        if gave_way.load(Ordering::SeqCst) || hung.load(Ordering::SeqCst) {
             self.abort.store(false, Ordering::SeqCst);
         }
+        // How this filming went, kept for Match history ("last filming") and the log.
+        let outcome = match &result {
+            _ if hung.load(Ordering::SeqCst) => "hung",
+            Err(e) if e.downcast_ref::<cs2hl_render::session::NotDrawing>().is_some() => "not_drawing",
+            Err(_) => "error",
+            Ok(_) if stopped => "stopped",
+            Ok(_) if gave_way.load(Ordering::SeqCst) => "gave_way",
+            Ok(_) => "done",
+        };
+        let message = match &result {
+            Err(e) => format!("{e:#}"),
+            Ok(_) => String::new(),
+        };
+        write_film_health(kind, outcome, made, total, &message);
+        // A hang is stopped and tried again later, like CS2 not opening.
+        let result = if hung.load(Ordering::SeqCst) && result.is_ok() { Err(anyhow::anyhow!("filming hung (no progress for {} min)", FILM_STALL.as_secs() / 60)) } else { result };
         match result {
             Err(e) if e.downcast_ref::<cs2hl_render::session::NotDrawing>().is_some() => {
                 vlog!("{noun}: {e}");
@@ -1030,6 +1116,19 @@ impl Worker {
         }
         stopped
     }
+}
+
+/// The latest filming's outcome (film_health.json in the data folder): when, what, how it ended
+/// ("done", "stopped", "gave_way", "hung", "not_drawing", "error"), clips made of those planned,
+/// and why it stopped.
+fn write_film_health(kind: &str, outcome: &str, made: usize, planned: usize, message: &str) {
+    let v = serde_json::json!({ "at": now_s(), "kind": kind, "outcome": outcome, "made": made, "planned": planned, "message": message });
+    let _ = std::fs::write(data_dir().join("film_health.json"), v.to_string());
+}
+
+/// What [`write_film_health`] last wrote (null if nothing has been filmed yet).
+pub fn film_health() -> serde_json::Value {
+    std::fs::read_to_string(data_dir().join("film_health.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(serde_json::Value::Null)
 }
 
 pub fn library_file(lib: &Path, rel: &str) -> Option<PathBuf> {
